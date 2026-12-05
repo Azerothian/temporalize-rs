@@ -15,13 +15,14 @@ use sea_orm::{ConnectOptions, Database};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
+use temporalio_client::errors::WorkflowGetResultError;
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions};
 use temporalio_client::{WorkflowGetResultOptions, WorkflowStartOptions};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use temporalio_sdk::{WorkflowContext, WorkflowContextView, WorkflowResult};
-use temporalize::temporal::{register, ModelProxy, TemporalizeClient};
-use temporalize::{ErrorType, Failure, Op, Options, Origin, Request, Temporalize};
+use temporalize::temporal::{register, ClientError, CountWorkflow, ModelProxy, TemporalizeClient};
+use temporalize::{ActivityConfig, ErrorType, Failure, Op, Options, Origin, Request, Temporalize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddNotes {
@@ -189,11 +190,56 @@ async fn operations_run_as_workflows_on_the_models_queue() {
     )
     .await
     .unwrap_err();
+    // the kind comes from the failure's type; the message is the guard's
     assert_eq!(bad.kind, Some(ErrorType::Forbidden), "{bad:?}");
+    assert!(
+        bad.message
+            .starts_with("temporalize: Unknown or not permitted filter operator"),
+        "{bad:?}"
+    );
     let no_ctx = run(Op::Count, Request::new("Note", serde_json::Value::Null))
         .await
         .unwrap_err();
     assert_eq!(no_ctx.kind, Some(ErrorType::ContextMissing), "{no_ctx:?}");
+
+    // the generic workflow runs its activity with the request's options
+    let timed = run(
+        Op::Count,
+        Request::new("Note", ctx.clone())
+            .activity_options(ActivityConfig::start_to_close(Duration::from_secs(10))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(timed, json!(1));
+    let soon: ActivityConfig =
+        serde_json::from_value(json!({"startToCloseTimeout": "soon"})).unwrap();
+    let refused = run(
+        Op::Count,
+        Request::new("Note", ctx.clone()).activity_options(soon.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.kind, Some(ErrorType::Validation), "{refused:?}");
+    // started without the client's check, the workflow itself refuses them
+    let handle = client
+        .start_workflow(
+            CountWorkflow::run,
+            Request::new("Note", ctx.clone()).activity_options(soon),
+            WorkflowStartOptions::new(queue.as_str(), format!("{prefix}-soon").as_str()).build(),
+        )
+        .await
+        .unwrap();
+    match handle
+        .get_result(WorkflowGetResultOptions::default())
+        .await
+        .unwrap_err()
+    {
+        WorkflowGetResultError::Failed(f) => assert_eq!(
+            ClientError::from_failure(&f).kind,
+            Some(ErrorType::Validation)
+        ),
+        other => panic!("{other:?}"),
+    }
 
     // an app workflow passes the caller's context to its activities
     let add = |context: Value, id: String| {
@@ -235,6 +281,18 @@ async fn operations_run_as_workflows_on_the_models_queue() {
             .all(|o| o.workflow_type.as_deref() == Some("addNotesWorkflow")
                 && o.queue.as_deref() == Some(queue.as_str())));
     }
+    // a whole mutation, as a plugin hands one off
+    let m = run(
+        Op::Mutate,
+        Request::new("Note", ctx.clone()).mutation(ormize::write::MutationArgs {
+            create: vec![json!({"text": "m"})],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(m[0]["text"], "m");
+
     // the hook refuses an untrusted context, and the workflow fails with it
     let refused = add(json!({"forged": true}), format!("{prefix}-forged"))
         .await

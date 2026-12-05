@@ -32,6 +32,10 @@ t.run(Op::FindAll, Request::new("Task", ctx).where_(json!({"done": {"eq": false}
 
 ## Operations
 
+Twelve: TS temporalize's ten, plus `mutate` and `csv`, which execute the
+writes an ormize `MutationPlugin` handed off (each entry or row guarded as
+its single operation would be).
+
 | Op | Engine call |
 | --- | --- |
 | `create` | writer create (input fields checked against `mutationCreateInput`) |
@@ -42,7 +46,9 @@ t.run(Op::FindAll, Request::new("Task", ctx).where_(json!({"done": {"eq": false}
 | `destroy` | writer delete (`where` required unless `all: true`) |
 | `select` | relationship verbs on the matched rows, gated as an update |
 | `classMethod` | the model's class method (`mutationClassMethods`) |
-| `instanceMethod` | a transform (`expose.instanceMethods.mutations`) through the update path's `apply`; any other instance method on the loaded row |
+| `instanceMethod` | a transform (`expose.instanceMethods.mutations`, params checked against its declared args) through the update path's `apply`; any other instance method on the loaded row |
+| `mutate` | a whole mutation (`create` / `update` / `delete` / `restore` / `select` entries, `apply`): the umbrella gate, then each entry through its single op's guards and each transform through the transform gate (`Request::mutation`) |
+| `csv` | a CSV upload's planned rows and `apply` (`Request::csv`): the `mutationCsv` gate, the op's gate, each row's input / keys / filter, then ormize's `write_csv` in one transaction |
 
 Every request carries a `context` (the caller). Guards, as in TS: context
 required (no `context.transaction`); pagination; every filter / order field
@@ -53,7 +59,15 @@ fields the caller may read. A model the caller may not see fails as unknown.
 
 Caller errors are `Failure`s with an `ErrorType`
 (`TemporalizeForbidden`, ...) and become **non-retryable**
-`ApplicationFailure`s; database errors stay retryable.
+`ApplicationFailure`s typed with that name; database errors stay
+retryable. `TemporalizeClient` reads the kind back from the failure's type
+(`ClientError::kind`), never from its text.
+
+Every mutating call (and instance method) runs in one transaction, which
+class and instance methods share through `MethodCall::conn`; a failed call
+leaves nothing written. Generic workflows take TS's `activityOptions`
+(`Request::activity_options`: timeouts and retries; default a 60 s
+start-to-close timeout).
 
 ## Contexts through workflows, and request hooks
 
@@ -85,7 +99,11 @@ is data anyone who can start a workflow can write: verify contexts here.
 - **Stricter filters.** An unknown filter / order field is refused even
   without a permission.
 - **Row-level security.** With `Options::rls` on Postgres, each call runs in
-  one transaction with the caller's role and settings.
+  one transaction with the caller's role and settings, methods included. No
+  model has to declare `options.rls`: configuring it is enough.
+- **Two more operations**, `mutate` and `csv` (and `mutateWorkflow`,
+  `csvWorkflow`). A CSV upload travels as `{ "op": "update", "rows": [{
+  "row": 1, "input": {...}, "where": {...} }], "apply": {...} }`.
 
 ## Caveats (as TS)
 
@@ -98,7 +116,12 @@ is data anyone who can start a workflow can write: verify contexts here.
 ```sh
 cargo test                       # the engine, on SQLite
 TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default cargo test --test temporal
+TEMPORALIZE_PG_URL=postgres://postgres:pw@127.0.0.1:5432 cargo test --features postgres --test rls
 ```
+
+The Postgres test creates (and drops) a database and a role of its own.
+[docs/specifications.md](docs/specifications.md) describes the behaviour in
+full.
 
 ## License
 

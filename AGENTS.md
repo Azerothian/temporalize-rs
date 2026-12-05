@@ -15,5 +15,12 @@ TS package in github.com/Azerothian/gqlize (`packages/temporalize`), and
   by `Handle::block_on`.
 - `tests/temporal.rs` needs `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` and
   skips without them. Use a namespace of your own and delete it afterwards.
+- `tests/rls.rs` needs `--features postgres` and `TEMPORALIZE_PG_URL`, and
+  skips without; it creates and drops its own database and role. Use a
+  throwaway Postgres of your own.
+- A `mutate` entry and a CSV row pass the same guards as the single
+  operation; every transform passes the transform gate and its args check.
+  Keep the per-guard cases in `tests/engine.rs`.
 - Checks: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`
-  (and with `--no-default-features --features sqlite`), `cargo test`.
+  (and with `--no-default-features --features sqlite`, and with
+  `--features postgres`), `cargo test` (and the env-gated tests above).

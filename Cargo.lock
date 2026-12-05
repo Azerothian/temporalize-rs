@@ -2001,7 +2001,7 @@ dependencies = [
 [[package]]
 name = "ormize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/ormize-rs?rev=76664d3e31a59b6d753aaf8b32458b2c55ea2254#76664d3e31a59b6d753aaf8b32458b2c55ea2254"
+source = "git+https://github.com/Azerothian/ormize-rs?rev=4e76d8529d57ddaaf9965486a28be80e06d72e51#4e76d8529d57ddaaf9965486a28be80e06d72e51"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3552,6 +3552,7 @@ dependencies = [
  "futures",
  "ormize",
  "sea-orm",
+ "sea-query",
  "serde",
  "serde_json",
  "temporalio-client",

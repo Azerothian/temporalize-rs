@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use ormize::definition::ExposedMethod;
+use ormize::adapter::Stmt;
+use ormize::definition::{ExposedMethod, MethodArg, MethodType};
+use ormize::entity::ModelBuilder;
+use ormize::model::Event;
 use ormize::permission::{Permission, RoleBased, RoleBasedOptions};
 use ormize::{describe, Models};
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
@@ -20,35 +23,123 @@ mod task {
         pub done: bool,
         pub owner_id: Option<i32>,
         pub secret: Option<String>,
+        #[sea_orm(has_many)]
+        pub notes: HasMany<super::note::Entity>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod note {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "notes")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub text: String,
+        pub task_id: Option<i32>,
+        #[sea_orm(belongs_to, from = "task_id", to = "id", on_delete = "SetNull")]
+        pub task: HasOne<super::task::Entity>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// `Note`'s hooks: the `before` query hook hides `hidden` notes (it sees
+/// only the caller's `where`), the `after` output hook drops `drop` notes
+/// and upper-cases the rest.
+fn note_hooks(m: ModelBuilder<note::Entity>) -> ModelBuilder<note::Entity> {
+    m.before(|h| match h.event {
+        Event::Query => {
+            if !h.context.is_object() {
+                return Err(ormize::OrmError::msg("the hook sees the caller's context"));
+            }
+            let mut v = h.value;
+            let hide = json!({ "text": { "ne": "hidden" } });
+            v["where"] = match v["where"].take() {
+                Value::Null => hide,
+                w => json!({ "and": [w, hide] }),
+            };
+            Ok(v)
+        }
+        _ => Ok(h.value),
+    })
+    .after(|h| match h.event {
+        Event::Output if h.value["text"] == "drop" => Ok(Value::Null),
+        Event::Output => {
+            let mut v = h.value;
+            v["text"] = json!(v["text"].as_str().unwrap_or("").to_uppercase());
+            Ok(v)
+        }
+        _ => Ok(h.value),
+    })
+}
+
 fn models() -> Models {
-    Models::new().model(
-        describe::<task::Entity>("Task")
-            .class_method(
-                "mutations",
-                "shout",
-                ExposedMethod::default(),
-                |call| async move {
-                    let s = call.args.get("text").and_then(Value::as_str).unwrap_or("");
-                    Ok(json!(s.to_uppercase()))
-                },
-            )
-            .instance_method("label", ExposedMethod::default(), |call| async move {
-                let row = call.row.unwrap_or_default();
-                Ok(json!(format!(
-                    "{}:{}",
-                    row["name"].as_str().unwrap_or(""),
-                    row["secret"].as_str().unwrap_or("-")
-                )))
-            })
-            .transform("finish", ExposedMethod::default(), |_call| {
-                Ok(json!({ "done": true }))
-            }),
-    )
+    Models::new()
+        .model(note_hooks(
+            describe::<note::Entity>("Note").writable("taskId"),
+        ))
+        .model(task_model())
+}
+
+fn rename_decl() -> ExposedMethod {
+    let mut decl = ExposedMethod::default();
+    decl.args.insert(
+        "to".into(),
+        MethodArg {
+            type_: MethodType::gql("String!"),
+            description: None,
+        },
+    );
+    decl
+}
+
+fn task_model() -> ModelBuilder<task::Entity> {
+    describe::<task::Entity>("Task")
+        .has_many("notes", task::Relation::Note)
+        .class_method(
+            "mutations",
+            "ghost",
+            ExposedMethod::default(),
+            |call| async move {
+                // a write through the method's connection, then a failure:
+                // the call's transaction must take the write back
+                call.conn
+                    .execute(Stmt::new(
+                        "INSERT INTO tasks (name, done) VALUES ('ghost', false)",
+                        vec![],
+                    ))
+                    .await?;
+                Err(ormize::OrmError::msg("boom"))
+            },
+        )
+        .class_method(
+            "mutations",
+            "shout",
+            ExposedMethod::default(),
+            |call| async move {
+                let s = call.args.get("text").and_then(Value::as_str).unwrap_or("");
+                Ok(json!(s.to_uppercase()))
+            },
+        )
+        .instance_method("label", ExposedMethod::default(), |call| async move {
+            let row = call.row.unwrap_or_default();
+            Ok(json!(format!(
+                "{}:{}",
+                row["name"].as_str().unwrap_or(""),
+                row["secret"].as_str().unwrap_or("-")
+            )))
+        })
+        .transform("finish", ExposedMethod::default(), |_call| {
+            Ok(json!({ "done": true }))
+        })
+        .transform("rename", rename_decl(), |call| {
+            Ok(json!({ "name": call.args["to"] }))
+        })
 }
 
 async fn db() -> DatabaseConnection {
@@ -57,6 +148,7 @@ async fn db() -> DatabaseConnection {
     let db = Database::connect(opts).await.unwrap();
     db.get_schema_builder()
         .register(task::Entity)
+        .register(note::Entity)
         .apply(&db)
         .await
         .unwrap();
@@ -72,7 +164,11 @@ fn permission_for(ctx: &Value) -> Option<Arc<dyn Permission>> {
             "scope": { "Task": { "read": { "own": "ownerId" }, "write": { "own": "ownerId" } } }
         },
         "admin": {},
-        "nobody": { "model": "deny" }
+        "nobody": { "model": "deny" },
+        "noFinish": { "mutationInstanceMethods": { "Task": { "finish": "deny" } } },
+        "noCsv": { "mutationCsv": { "Task": "deny" } },
+        "noMutations": { "mutation": { "Task": "deny" } },
+        "noNotes": { "relationship": { "Task": { "notes": "deny" } } }
     });
     let role = ctx.get("role").and_then(Value::as_str).unwrap_or("member");
     Some(Arc::new(RoleBased::new(
@@ -570,13 +666,8 @@ async fn a_csv_upload_runs_directly_and_each_row_is_guarded() {
             })
             .collect::<Vec<_>>()
     };
-    let req = |rows| Request {
-        csv: Some(CsvUpload {
-            op: CsvOperation::Create,
-            rows,
-        }),
-        ..Request::new("Task", member(4))
-    };
+    let req =
+        |rows| Request::new("Task", member(4)).csv(CsvUpload::new(CsvOperation::Create, rows));
     let out = t
         .run(Op::Csv, &req(rows(&[("a", json!({})), ("b", json!({}))])))
         .await
@@ -594,4 +685,474 @@ async fn a_csv_upload_runs_directly_and_each_row_is_guarded() {
         .await
         .unwrap();
     assert_eq!(count, json!(2), "nothing of the refused upload was written");
+}
+
+fn mutation(m: Value) -> ormize::write::MutationArgs {
+    let req: Request = serde_json::from_value(json!({
+        "model": "Task", "context": {}, "mutation": m
+    }))
+    .expect("a mutation on the wire, absent lists empty");
+    req.mutation.unwrap()
+}
+
+fn mutate(ctx: Value, m: Value) -> Request {
+    Request::new("Task", ctx).mutation(mutation(m))
+}
+
+#[tokio::test]
+async fn mutate_entries_pass_their_single_op_guards() {
+    let t = engine(Options::default().resolve_permission(permission_for)).await;
+    seed(&t).await;
+    let refused = |m: Value| mutate(member(7), m);
+    // restore and select entries need a filter, as update / delete do
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(json!({"restore": [{}]}))).await),
+        Some(ErrorType::UnscopedMutation)
+    );
+    assert_eq!(
+        kind(
+            t.run(
+                Op::Mutate,
+                &refused(json!({"select": [{"where": {}, "input": {}}]}))
+            )
+            .await
+        ),
+        Some(ErrorType::UnscopedMutation)
+    );
+    // a select entry takes relationship verbs only
+    let scalar = json!({"select": [{"where": {"name": {"eq": "a"}}, "input": {"done": true}}]});
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(scalar)).await),
+        Some(ErrorType::Forbidden)
+    );
+    // an update entry's limit is checked
+    let limit =
+        json!({"update": [{"where": {"name": {"eq": "a"}}, "input": {"done": true}, "limit": 0}]});
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(limit)).await),
+        Some(ErrorType::Validation)
+    );
+    // a delete entry's filter is checked against the field gates
+    assert_eq!(
+        kind(
+            t.run(
+                Op::Mutate,
+                &refused(json!({"delete": [{"secret": {"eq": "s1"}}]}))
+            )
+            .await
+        ),
+        Some(ErrorType::Forbidden)
+    );
+    // `apply` goes through the transform gate, the method lookup and the
+    // declared args
+    let finish = json!({"update": [{"where": {"name": {"eq": "a"}}, "input": {}}], "apply": {"finish": true}});
+    assert_eq!(
+        kind(
+            t.run(
+                Op::Mutate,
+                &mutate(
+                    json!({"role": "noFinish", "user": {"id": 7}}),
+                    finish.clone()
+                )
+            )
+            .await
+        ),
+        Some(ErrorType::Forbidden)
+    );
+    let unknown = json!({"update": [{"where": {"name": {"eq": "a"}}, "input": {}}], "apply": {"label": true}});
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(unknown)).await),
+        Some(ErrorType::UnknownMethod)
+    );
+    let bad_args = json!({"update": [{"where": {"name": {"eq": "a"}}, "input": {}}], "apply": {"rename": {"to": 5}}});
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(bad_args)).await),
+        Some(ErrorType::Validation)
+    );
+    let rows = t.run(Op::Mutate, &refused(finish)).await.unwrap();
+    assert_eq!(rows[0]["done"], json!(true), "{rows}");
+    // an empty mutation passes the umbrella gate, then is refused
+    assert_eq!(
+        kind(
+            t.run(
+                Op::Mutate,
+                &mutate(json!({"role": "noMutations", "user": {"id": 7}}), json!({}))
+            )
+            .await
+        ),
+        Some(ErrorType::Forbidden)
+    );
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(json!({}))).await),
+        Some(ErrorType::Validation)
+    );
+    // `all` covers one entry: per entry, or the request's for a single entry
+    let two = json!({"update": [{"where": {}, "input": {"done": true}}], "delete": [{"name": {"eq": "b"}}]});
+    assert_eq!(
+        kind(t.run(Op::Mutate, &refused(two).all()).await),
+        Some(ErrorType::Validation),
+        "the request's all never reaches several entries"
+    );
+    let per_entry = json!({"update": [{"where": {}, "input": {"done": true}, "all": true}], "delete": [{"name": {"eq": "b"}}]});
+    let rows = t.run(Op::Mutate, &refused(per_entry)).await.unwrap();
+    assert_eq!(
+        rows.as_array().unwrap().len(),
+        3,
+        "a, b updated; b deleted: {rows}"
+    );
+    let left = t
+        .run(Op::Count, &Request::new("Task", member(7)))
+        .await
+        .unwrap();
+    assert_eq!(left, json!(1), "the update stayed in the caller's scope");
+    let single = refused(json!({"update": [{"where": {}, "input": {"done": false}}]})).all();
+    let rows = t.run(Op::Mutate, &single).await.unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_write_leaves_nothing_behind() {
+    let t = engine(Options::default()).await;
+    seed(&t).await;
+    // the second entry fails in the writer (a nested note without its
+    // required text): the first entry is rolled back with it
+    let m = json!({
+        "create": [{"name": "kept?", "done": false}],
+        "update": [{"where": {"name": {"eq": "a"}}, "input": {"notes": {"create": {"text": null}}}}]
+    });
+    let out = t.run(Op::Mutate, &mutate(admin(), m)).await;
+    assert!(out.is_err(), "{out:?}");
+    let count = t
+        .run(Op::Count, &Request::new("Task", admin()))
+        .await
+        .unwrap();
+    assert_eq!(count, json!(3), "the create was taken back");
+}
+
+#[tokio::test]
+async fn select_runs_relationship_verbs_on_the_matched_rows() {
+    let t = engine(Options::default().resolve_permission(permission_for)).await;
+    seed(&t).await;
+    for text in ["n1", "n2"] {
+        t.run(
+            Op::Create,
+            &Request::new("Note", admin()).input(json!({ "text": text })),
+        )
+        .await
+        .unwrap();
+    }
+    let a = t
+        .run(
+            Op::FindOne,
+            &Request::new("Task", admin()).where_(json!({"name": {"eq": "a"}})),
+        )
+        .await
+        .unwrap();
+    let select = |ctx: Value| {
+        Request::new("Task", ctx)
+            .where_(json!({"name": {"eq": "a"}}))
+            .input(json!({"notes": {"add": {"text": {"eq": "n1"}}}}))
+    };
+    let rows = t.run(Op::Select, &select(admin())).await.unwrap();
+    assert_eq!(rows[0]["name"], "a");
+    let linked = t
+        .run(
+            Op::Count,
+            &Request::new("Note", admin()).where_(json!({"taskId": {"eq": a["id"]}})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked, json!(1));
+    // gated and scoped as an update
+    let scalar = Request::new("Task", admin())
+        .where_(json!({"name": {"eq": "a"}}))
+        .input(json!({"done": true}));
+    assert_eq!(
+        kind(t.run(Op::Select, &scalar).await),
+        Some(ErrorType::Forbidden)
+    );
+    assert_eq!(
+        kind(
+            t.run(
+                Op::Select,
+                &select(json!({"role": "noNotes", "user": {"id": 1}}))
+            )
+            .await
+        ),
+        Some(ErrorType::Forbidden)
+    );
+    let unscoped = Request::new("Task", admin()).input(json!({}));
+    assert_eq!(
+        kind(t.run(Op::Select, &unscoped).await),
+        Some(ErrorType::UnscopedMutation)
+    );
+    // outside the caller's scope: nothing matched, nothing linked
+    let theirs = t.run(Op::Select, &select(member(8))).await.unwrap();
+    assert_eq!(theirs, json!([]));
+}
+
+#[tokio::test]
+async fn read_hooks_see_the_callers_half_and_shape_rows() {
+    let t = engine(Options::default()).await;
+    for text in ["one", "hidden", "drop"] {
+        t.run(
+            Op::Create,
+            &Request::new("Note", admin()).input(json!({ "text": text })),
+        )
+        .await
+        .unwrap();
+    }
+    let all = t
+        .run(Op::FindAll, &Request::new("Note", admin()))
+        .await
+        .unwrap();
+    // `before` hid `hidden` (from the total too); `after` dropped `drop`
+    // from the rows and upper-cased the rest
+    assert_eq!(all["total"], json!(2), "{all}");
+    assert_eq!(
+        all["rows"],
+        json!([{"id": 1, "text": "ONE", "taskId": null}])
+    );
+    // the hook's filter is merged with the caller's
+    let filtered = t
+        .run(
+            Op::Count,
+            &Request::new("Note", admin()).where_(json!({"text": {"eq": "hidden"}})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered, json!(0));
+}
+
+#[tokio::test]
+async fn transform_params_are_checked_against_their_args() {
+    let t = engine(Options::default().resolve_permission(permission_for)).await;
+    seed(&t).await;
+    let a = t
+        .run(
+            Op::FindOne,
+            &Request::new("Task", admin()).where_(json!({"name": {"eq": "a"}})),
+        )
+        .await
+        .unwrap();
+    let call = |method: &str, args: Option<Value>| {
+        Request::new("Task", admin())
+            .id(a["id"].clone())
+            .method(method, args)
+    };
+    assert_eq!(
+        kind(
+            t.run(Op::InstanceMethod, &call("rename", Some(json!({"to": 5}))))
+                .await
+        ),
+        Some(ErrorType::Validation)
+    );
+    assert_eq!(
+        kind(t.run(Op::InstanceMethod, &call("rename", None)).await),
+        Some(ErrorType::Validation),
+        "a required arg"
+    );
+    assert_eq!(
+        kind(
+            t.run(Op::InstanceMethod, &call("finish", Some(json!({"x": 1}))))
+                .await
+        ),
+        Some(ErrorType::Validation),
+        "takes no arguments"
+    );
+    let renamed = t
+        .run(
+            Op::InstanceMethod,
+            &call("rename", Some(json!({"to": "zz"}))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed["name"], "zz");
+    // the transform gate
+    let denied = Request::new("Task", json!({"role": "noFinish", "user": {"id": 7}}))
+        .id(a["id"].clone())
+        .method("finish", None);
+    assert_eq!(
+        kind(t.run(Op::InstanceMethod, &denied).await),
+        Some(ErrorType::Forbidden)
+    );
+}
+
+#[tokio::test]
+async fn methods_run_in_the_calls_transaction() {
+    let t = engine(Options::default()).await;
+    let ghost = Request::new("Task", admin()).method("ghost", None);
+    let out = t.run(Op::ClassMethod, &ghost).await;
+    assert_eq!(out.unwrap_err().message, "boom");
+    let count = t
+        .run(Op::Count, &Request::new("Task", admin()))
+        .await
+        .unwrap();
+    assert_eq!(count, json!(0), "the method's write was rolled back");
+}
+
+#[tokio::test]
+async fn csv_uploads_check_their_gate_keys_and_transforms() {
+    use ormize::csv::{CsvOperation, RowArgs};
+    use temporalize::CsvUpload;
+
+    let t = engine(Options::default().resolve_permission(permission_for)).await;
+    seed(&t).await;
+    let row = |n: usize, name: &str| {
+        (
+            n,
+            RowArgs {
+                input: Some(json!({"name": format!("{name}!")})),
+                where_: Some(json!({"name": {"eq": name}})),
+            },
+        )
+    };
+    let upload = CsvUpload::new(CsvOperation::Update, vec![row(1, "a"), row(2, "b")]).apply(Some(
+        serde_json::from_value(json!({"finish": true})).unwrap(),
+    ));
+    // TS ormize's names on the wire
+    assert_eq!(
+        serde_json::to_value(&upload).unwrap(),
+        json!({
+            "op": "update",
+            "rows": [
+                {"row": 1, "input": {"name": "a!"}, "where": {"name": {"eq": "a"}}},
+                {"row": 2, "input": {"name": "b!"}, "where": {"name": {"eq": "b"}}}
+            ],
+            "apply": {"finish": true}
+        })
+    );
+    let back: CsvUpload = serde_json::from_value(serde_json::to_value(&upload).unwrap()).unwrap();
+    assert_eq!(back, upload);
+
+    let denied =
+        Request::new("Task", json!({"role": "noCsv", "user": {"id": 7}})).csv(upload.clone());
+    assert_eq!(
+        kind(t.run(Op::Csv, &denied).await),
+        Some(ErrorType::Forbidden)
+    );
+    // an update row with no key would match every row
+    let keyless = CsvUpload::new(
+        CsvOperation::Update,
+        vec![(
+            1,
+            RowArgs {
+                input: Some(json!({"done": true})),
+                where_: None,
+            },
+        )],
+    );
+    assert_eq!(
+        kind(
+            t.run(Op::Csv, &Request::new("Task", member(7)).csv(keyless))
+                .await
+        ),
+        Some(ErrorType::UnscopedMutation)
+    );
+    // the upload's transforms reach the writer
+    let rows = t
+        .run(
+            Op::Csv,
+            &Request::new("Task", member(7)).csv(upload.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2, "{rows}");
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["done"] == json!(true)),
+        "{rows}"
+    );
+    // and are gated like `apply`
+    let no_finish =
+        Request::new("Task", json!({"role": "noFinish", "user": {"id": 7}})).csv(upload);
+    assert_eq!(
+        kind(t.run(Op::Csv, &no_finish).await),
+        Some(ErrorType::Forbidden)
+    );
+    // a row that matches nothing (here: outside the scope) fails the upload
+    let theirs = CsvUpload::new(
+        CsvOperation::Delete,
+        vec![(
+            1,
+            RowArgs {
+                input: None,
+                where_: Some(json!({"name": {"eq": "c"}})),
+            },
+        )],
+    );
+    let err = t
+        .run(Op::Csv, &Request::new("Task", member(7)).csv(theirs))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, Some(ErrorType::Validation));
+    assert!(err.message.contains("CSV_ROW_NO_MATCH"), "{err}");
+}
+
+#[tokio::test]
+async fn switches_expose_and_regex() {
+    let off = engine(Options {
+        expose_class_methods: false,
+        expose_instance_methods: false,
+        regex_operators: true,
+        ..Default::default()
+    })
+    .await;
+    seed(&off).await;
+    let shout = Request::new("Task", admin()).method("shout", Some(json!({"text": "hi"})));
+    assert_eq!(
+        kind(off.run(Op::ClassMethod, &shout).await),
+        Some(ErrorType::UnknownMethod)
+    );
+    let label = Request::new("Task", admin())
+        .id(json!(1))
+        .method("label", None);
+    assert_eq!(
+        kind(off.run(Op::InstanceMethod, &label).await),
+        Some(ErrorType::UnknownMethod)
+    );
+    // regex operators pass the guard (SQLite has no REGEXP: the database
+    // refuses it, retryably)
+    let regex = Request::new("Task", admin()).where_(json!({"name": {"regexp": "^a"}}));
+    let out = off.run(Op::Count, &regex).await;
+    assert!(
+        out.as_ref().map_or_else(|e| e.retryable(), |_| true),
+        "{out:?}"
+    );
+}
+
+#[cfg(feature = "temporal")]
+#[test]
+fn generic_workflows_take_activity_options() {
+    use std::time::Duration;
+    use temporalio_common::ActivityCloseTimeouts;
+    use temporalize::temporal::activity_options;
+    use temporalize::ActivityConfig;
+
+    let default = activity_options(None).unwrap();
+    assert!(matches!(
+        default.close_timeouts,
+        ActivityCloseTimeouts::StartToClose(d) if d == Duration::from_secs(60)
+    ));
+    let req: Request = serde_json::from_value(json!({
+        "model": "Task", "context": {},
+        "activityOptions": {"startToCloseTimeout": "5 minutes", "heartbeatTimeout": 1500,
+                            "retry": {"maximumAttempts": 3}}
+    }))
+    .unwrap();
+    let o = activity_options(req.activity_options.as_ref()).unwrap();
+    assert!(matches!(
+        o.close_timeouts,
+        ActivityCloseTimeouts::StartToClose(d) if d == Duration::from_secs(300)
+    ));
+    assert_eq!(o.heartbeat_timeout, Some(Duration::from_millis(1500)));
+    assert_eq!(o.retry_policy.unwrap().maximum_attempts(), 3);
+    let bad: ActivityConfig =
+        serde_json::from_value(json!({"scheduleToCloseTimeout": "soon"})).unwrap();
+    assert_eq!(
+        activity_options(Some(&bad)).unwrap_err().kind,
+        Some(ErrorType::Validation)
+    );
 }

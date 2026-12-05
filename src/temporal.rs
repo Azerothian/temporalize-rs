@@ -6,7 +6,9 @@
 //!   `ApplicationFailure` whose type is the [`ErrorType`] name; a database
 //!   error is retryable.
 //! - **Workflows** `<op>Workflow` (TS names: `createWorkflow`,
-//!   `findAllWorkflow`, ...) run their one activity on the model's queue.
+//!   `findAllWorkflow`, ..., plus `mutateWorkflow` and `csvWorkflow`) run
+//!   their one activity on the model's queue, with the request's
+//!   `activityOptions` (default: a 60 s start-to-close timeout).
 //!   Write your own workflows for real orchestration, calling the activities
 //!   (`TemporalizeActivities::create`, ...) directly.
 //! - [`register`] puts both on a worker for one queue;
@@ -16,8 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
+use temporalio_client::errors::WorkflowGetResultError;
 use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
-use temporalio_common::error::ApplicationFailure;
+use temporalio_common::error::{ApplicationFailure, IncomingError};
+use temporalio_common::{ActivityCloseTimeouts, RetryPolicy};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::{
@@ -26,22 +30,71 @@ use temporalio_sdk::{
 };
 
 use crate::engine::Temporalize;
-use crate::names::{ErrorType, Failure, Op, Request};
+use crate::names::{ActivityConfig, ErrorType, Failure, Op, Request, WireDuration};
 use crate::queue::{Origin, QueueMap};
 
-/// How long one activity may run (TS `DEFAULT_ACTIVITY_OPTIONS`).
+/// How long one activity may run by default (TS `DEFAULT_ACTIVITY_OPTIONS`).
 pub const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn to_activity_error(f: Failure) -> ActivityError {
+/// A [`Failure`] as Temporal carries it: a caller error is a non-retryable
+/// `ApplicationFailure` whose type is the [`ErrorType`] name; anything else
+/// is untyped and retryable.
+fn application_failure(f: &Failure) -> ApplicationFailure {
     let source = anyhow::anyhow!(f.message.clone());
-    let failure = match f.kind {
+    match f.kind {
         Some(k) => ApplicationFailure::builder(source)
             .type_name(k.as_str().to_owned())
             .non_retryable(true)
             .build(),
         None => ApplicationFailure::builder(source).build(),
+    }
+}
+
+fn to_activity_error(f: Failure) -> ActivityError {
+    ActivityError::from(application_failure(&f))
+}
+
+/// The activity options a generic workflow runs its activity with (TS
+/// `activityOptions`): [`ACTIVITY_TIMEOUT`] start-to-close unless the
+/// request sets a close timeout.
+pub fn activity_options(config: Option<&ActivityConfig>) -> Result<ActivityOptions, Failure> {
+    let Some(c) = config else {
+        return Ok(ActivityOptions::start_to_close_timeout(ACTIVITY_TIMEOUT));
     };
-    ActivityError::from(failure)
+    c.check()?;
+    // `check` passed: every duration parses
+    let d = |v: &Option<WireDuration>| v.as_ref().and_then(|v| v.to_duration().ok());
+    let close = match (
+        d(&c.start_to_close_timeout),
+        d(&c.schedule_to_close_timeout),
+    ) {
+        (Some(start_to_close), Some(schedule_to_close)) => {
+            ActivityCloseTimeouts::ScheduleAndStartToClose {
+                schedule_to_close,
+                start_to_close,
+            }
+        }
+        (None, Some(s)) => ActivityCloseTimeouts::ScheduleToClose(s),
+        (Some(s), None) => ActivityCloseTimeouts::StartToClose(s),
+        (None, None) => ActivityCloseTimeouts::StartToClose(ACTIVITY_TIMEOUT),
+    };
+    let mut o = ActivityOptions::with_close_timeouts(close).build();
+    o.schedule_to_start_timeout = d(&c.schedule_to_start_timeout);
+    o.heartbeat_timeout = d(&c.heartbeat_timeout);
+    if let Some(r) = &c.retry {
+        let mut p = RetryPolicy::default();
+        if let Some(i) = d(&r.initial_interval) {
+            p.set_initial_interval(i);
+        }
+        if let Some(b) = r.backoff_coefficient {
+            p.set_backoff_coefficient(b);
+        }
+        p.set_maximum_interval(d(&r.maximum_interval));
+        p.set_maximum_attempts(r.maximum_attempts.unwrap_or(0));
+        p.set_non_retryable_error_types(r.non_retryable_error_types.clone());
+        o.retry_policy = Some(p);
+    }
+    Ok(o)
 }
 
 /// The activities for one task queue: every operation, refusing models the
@@ -211,13 +264,9 @@ macro_rules! generic_workflow {
             #[run(name = $name)]
             pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
                 let req = ctx.state(|s| s.req.clone());
-                let out = ctx
-                    .execute_activity(
-                        $activity,
-                        req,
-                        ActivityOptions::start_to_close_timeout(ACTIVITY_TIMEOUT),
-                    )
-                    .await?;
+                let options = activity_options(req.activity_options.as_ref())
+                    .map_err(|f| application_failure(&f))?;
+                let out = ctx.execute_activity($activity, req, options).await?;
                 Ok(out)
             }
         }
@@ -513,8 +562,9 @@ pub struct TemporalizeClient {
     id_prefix: String,
 }
 
-/// A failed client call. `kind` is set when the activity failed with a
-/// caller error ([`ErrorType`]).
+/// A failed client call. `kind` is set when the activity (or a request
+/// hook, or the generic workflow) failed with a caller error: read from the
+/// `ApplicationFailure`'s type, never from its text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientError {
     pub kind: Option<ErrorType>,
@@ -529,30 +579,42 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-const ALL_KINDS: [ErrorType; 7] = [
-    ErrorType::ContextMissing,
-    ErrorType::UnknownModel,
-    ErrorType::UnknownMethod,
-    ErrorType::Forbidden,
-    ErrorType::Validation,
-    ErrorType::NotFound,
-    ErrorType::UnscopedMutation,
-];
-
-fn client_error<E: std::error::Error + 'static>(e: E) -> ClientError {
-    // the failure chain (workflow → activity → application failure) carries
-    // the application failure's type name; its innermost message is the
-    // useful one
-    let chain = format!("{e:?}");
-    let mut message = e.to_string();
-    let mut source = e.source();
-    while let Some(s) = source {
-        message = s.to_string();
-        source = s.source();
+impl ClientError {
+    /// A workflow failure: the failure chain (workflow → activity →
+    /// application failure) is walked to its end; `kind` is the innermost
+    /// application failure typed with an [`ErrorType`] name, `message` the
+    /// innermost failure's message.
+    pub fn from_failure(e: &IncomingError) -> Self {
+        let mut kind = None;
+        let mut message = e.failure().message.clone();
+        let mut next = Some(e);
+        while let Some(f) = next {
+            if let IncomingError::Application(a) = f {
+                if let Some(k) = a.type_name().and_then(ErrorType::from_name) {
+                    kind = Some(k);
+                }
+            }
+            message = f.failure().message.clone();
+            next = f.cause();
+        }
+        ClientError { kind, message }
     }
+}
+
+fn get_result_error(e: WorkflowGetResultError) -> ClientError {
+    match &e {
+        WorkflowGetResultError::Failed(f) => ClientError::from_failure(f),
+        _ => ClientError {
+            kind: None,
+            message: e.to_string(),
+        },
+    }
+}
+
+fn start_error(e: impl std::error::Error) -> ClientError {
     ClientError {
-        kind: ALL_KINDS.into_iter().find(|k| chain.contains(k.as_str())),
-        message,
+        kind: None,
+        message: e.to_string(),
     }
 }
 
@@ -577,6 +639,8 @@ impl TemporalizeClient {
 
     /// Run `op` and wait for its result. `workflow_id`: a stable id makes a
     /// retried call deduplicate (a create's activity is at-least-once).
+    /// `req.activity_options` sets the workflow's activity timeouts and
+    /// retries (checked here first: a bad duration is a `Validation` error).
     pub async fn run(
         &self,
         op: Op,
@@ -591,6 +655,12 @@ impl TemporalizeClient {
                 message: format!("temporalize: no task queue for model '{}'", req.model),
             })?
             .to_string();
+        if let Some(o) = &req.activity_options {
+            o.check().map_err(|f| ClientError {
+                kind: f.kind,
+                message: f.message,
+            })?;
+        }
         let id = workflow_id.unwrap_or_else(|| {
             format!(
                 "{}{}-{}-{}",
@@ -607,11 +677,11 @@ impl TemporalizeClient {
                     .client
                     .start_workflow($wf::run, req, opts)
                     .await
-                    .map_err(client_error)?;
+                    .map_err(start_error)?;
                 handle
                     .get_result(WorkflowGetResultOptions::default())
                     .await
-                    .map_err(client_error)
+                    .map_err(get_result_error)
             }};
         }
         match op {

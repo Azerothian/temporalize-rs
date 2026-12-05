@@ -26,7 +26,9 @@ temporal = [
 ]
 
 [dependencies]
-ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "76664d3e31a59b6d753aaf8b32458b2c55ea2254" }
+ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "4e76d8529d57ddaaf9965486a28be80e06d72e51" }
+# only for the `Connection` signature (ormize's own sea-query)
+sea-query = { version = "~1.0.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tracing = "0.1"
@@ -41,7 +43,7 @@ uuid = { version = "1", features = ["v4"], optional = true }
 anyhow = { version = "1", optional = true }
 
 [dev-dependencies]
-sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros", "sqlx-sqlite", "with-json"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros", "sqlx-sqlite", "sqlx-postgres", "with-json"] }
 tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread"] }
 
 [lints.clippy]

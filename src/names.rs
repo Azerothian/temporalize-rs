@@ -113,6 +113,21 @@ pub enum ErrorType {
 }
 
 impl ErrorType {
+    pub const ALL: [ErrorType; 7] = [
+        ErrorType::ContextMissing,
+        ErrorType::UnknownModel,
+        ErrorType::UnknownMethod,
+        ErrorType::Forbidden,
+        ErrorType::Validation,
+        ErrorType::NotFound,
+        ErrorType::UnscopedMutation,
+    ];
+
+    /// The type named `name` (an `ApplicationFailure`'s type), if any.
+    pub fn from_name(name: &str) -> Option<ErrorType> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorType::ContextMissing => "TemporalizeContextMissing",
@@ -204,20 +219,294 @@ pub struct Request {
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
-    /// `mutate`: the mutation's entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `mutate`: the mutation's entries. On the wire a gqlize mutation's
+    /// arguments (`{ "create": [...], "update": [...], "apply": {...} }`);
+    /// an absent list is empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "mutation_wire"
+    )]
     pub mutation: Option<ormize::write::MutationArgs>,
-    /// `csv`: the upload's operation and planned rows.
+    /// `csv`: the upload's operation, planned rows and transforms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csv: Option<CsvUpload>,
+    /// The generic workflow's options for the activity it runs (TS
+    /// `activityOptions`); the default is a 60 s start-to-close timeout.
+    /// Activities ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_options: Option<ActivityConfig>,
 }
 
 /// A CSV upload's writes: one operation, the planned rows (1-based row
-/// numbers, each row's `input` / `where`).
+/// numbers, each row's `input` / `where`) and the upload's transforms.
+///
+/// On the wire (TS ormize's `CsvOperation` / `CsvRowArgs` names):
+/// `{ "op": "create", "rows": [{ "row": 1, "input": {...}, "where": {...} }],
+/// "apply": {...} }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CsvUpload {
+    #[serde(with = "csv_op")]
     pub op: ormize::csv::CsvOperation,
+    #[serde(with = "csv_rows")]
     pub rows: Vec<(usize, ormize::csv::RowArgs)>,
+    /// The upload's transforms (ormize `CsvRequest::apply`, the plugin's
+    /// `CsvCall::apply`), run on every created / updated row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply: Option<Map<String, Value>>,
+}
+
+impl CsvUpload {
+    pub fn new(op: ormize::csv::CsvOperation, rows: Vec<(usize, ormize::csv::RowArgs)>) -> Self {
+        CsvUpload {
+            op,
+            rows,
+            apply: None,
+        }
+    }
+
+    pub fn apply(mut self, apply: Option<Map<String, Value>>) -> Self {
+        self.apply = apply;
+        self
+    }
+}
+
+impl From<ormize::plugin::CsvCall> for CsvUpload {
+    /// A handed-off upload (its model and context travel in the [`Request`]).
+    fn from(call: ormize::plugin::CsvCall) -> Self {
+        CsvUpload {
+            op: call.op,
+            rows: call.rows,
+            apply: call.apply,
+        }
+    }
+}
+
+mod csv_op {
+    use ormize::csv::CsvOperation;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(op: &CsvOperation, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(op.name())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CsvOperation, D::Error> {
+        let name = String::deserialize(d)?;
+        match name.as_str() {
+            "create" => Ok(CsvOperation::Create),
+            "update" => Ok(CsvOperation::Update),
+            "delete" => Ok(CsvOperation::Delete),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["create", "update", "delete"],
+            )),
+        }
+    }
+}
+
+mod csv_rows {
+    use ormize::csv::RowArgs;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    #[derive(Serialize, Deserialize)]
+    struct Row {
+        row: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "where")]
+        where_: Option<Value>,
+    }
+
+    pub fn serialize<S: Serializer>(rows: &[(usize, RowArgs)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(rows.iter().map(|(row, a)| Row {
+            row: *row,
+            input: a.input.clone(),
+            where_: a.where_.clone(),
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(usize, RowArgs)>, D::Error> {
+        Ok(Vec::<Row>::deserialize(d)?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.row,
+                    RowArgs {
+                        input: r.input,
+                        where_: r.where_,
+                    },
+                )
+            })
+            .collect())
+    }
+}
+
+mod mutation_wire {
+    use ormize::write::MutationArgs;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::{Map, Value};
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apply: Option<Map<String, Value>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        create: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        update: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delete: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restore: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        select: Vec<Value>,
+    }
+
+    pub fn serialize<S: Serializer>(m: &Option<MutationArgs>, s: S) -> Result<S::Ok, S::Error> {
+        m.as_ref()
+            .map(|m| Wire {
+                apply: m.apply.clone(),
+                create: m.create.clone(),
+                update: m.update.clone(),
+                delete: m.delete.clone(),
+                restore: m.restore.clone(),
+                select: m.select.clone(),
+            })
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MutationArgs>, D::Error> {
+        Ok(Option::<Wire>::deserialize(d)?.map(|w| MutationArgs {
+            apply: w.apply,
+            create: w.create,
+            update: w.update,
+            delete: w.delete,
+            restore: w.restore,
+            select: w.select,
+        }))
+    }
+}
+
+/// A duration as TS Temporal takes one: milliseconds, or an `ms`-style
+/// string (`"1 minute"`, `"30s"`, `"500ms"`, `"2h"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WireDuration {
+    Millis(f64),
+    Text(String),
+}
+
+impl WireDuration {
+    pub fn to_duration(&self) -> Result<std::time::Duration, String> {
+        let ms = match self {
+            WireDuration::Millis(ms) => *ms,
+            WireDuration::Text(t) => {
+                parse_ms(t).ok_or_else(|| format!("'{t}' is not a duration"))?
+            }
+        };
+        if !ms.is_finite() || ms < 0.0 {
+            return Err(format!("{ms} is not a duration"));
+        }
+        Ok(std::time::Duration::from_secs_f64(ms / 1000.0))
+    }
+}
+
+impl From<std::time::Duration> for WireDuration {
+    fn from(d: std::time::Duration) -> Self {
+        WireDuration::Millis(d.as_secs_f64() * 1000.0)
+    }
+}
+
+/// `ms`'s parse: a number and an optional unit (milliseconds when none).
+fn parse_ms(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(t.len());
+    let n: f64 = t[..split].parse().ok()?;
+    let unit = t[split..].trim().to_ascii_lowercase();
+    let factor = match unit.as_str() {
+        "" | "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1.0,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1000.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+        "d" | "day" | "days" => 86_400_000.0,
+        "w" | "week" | "weeks" => 604_800_000.0,
+        "y" | "yr" | "yrs" | "year" | "years" => 31_557_600_000.0,
+        _ => return None,
+    };
+    Some(n * factor)
+}
+
+/// TS `RetryPolicy`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_interval: Option<WireDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_coefficient: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_interval: Option<WireDuration>,
+    /// 0 (the default): unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_retryable_error_types: Vec<String>,
+}
+
+/// TS `ActivityOptions`, as a generic workflow takes them in its input
+/// (`activityOptions`). Unset timeouts are the SDK's defaults, except that
+/// with neither close timeout set the start-to-close timeout is 60 s.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_to_close_timeout: Option<WireDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_to_close_timeout: Option<WireDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_to_start_timeout: Option<WireDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_timeout: Option<WireDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryConfig>,
+}
+
+impl ActivityConfig {
+    /// Only a start-to-close timeout.
+    pub fn start_to_close(d: std::time::Duration) -> Self {
+        ActivityConfig {
+            start_to_close_timeout: Some(d.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Every duration parses (a caller error otherwise).
+    pub fn check(&self) -> Result<(), Failure> {
+        let all = [
+            &self.start_to_close_timeout,
+            &self.schedule_to_close_timeout,
+            &self.schedule_to_start_timeout,
+            &self.heartbeat_timeout,
+        ];
+        let retry = self.retry.as_ref();
+        for d in all
+            .into_iter()
+            .chain(retry.map(|r| &r.initial_interval))
+            .chain(retry.map(|r| &r.maximum_interval))
+            .flatten()
+        {
+            d.to_duration().map_err(|e| {
+                Failure::caller(
+                    ErrorType::Validation,
+                    format!("temporalize: activityOptions: {e}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Request {
@@ -267,6 +556,22 @@ impl Request {
     pub fn method(mut self, m: impl Into<String>, args: Option<Value>) -> Self {
         self.method = Some(m.into());
         self.args = args;
+        self
+    }
+
+    pub fn mutation(mut self, m: ormize::write::MutationArgs) -> Self {
+        self.mutation = Some(m);
+        self
+    }
+
+    pub fn csv(mut self, upload: CsvUpload) -> Self {
+        self.csv = Some(upload);
+        self
+    }
+
+    /// The generic workflow's activity options (timeouts, retries).
+    pub fn activity_options(mut self, options: ActivityConfig) -> Self {
+        self.activity_options = Some(options);
         self
     }
 }

@@ -4,17 +4,22 @@
 
 use std::sync::Arc;
 
-use ormize::adapter::{Backend, Pool, Transaction};
+use ormize::adapter::{
+    Backend, BoxFut, ColumnSpec, Connection, ExecResult, Pool, Stmt, Transaction,
+};
+use ormize::definition::ExposedMethod;
 use ormize::model::{Event, MethodCall, Model};
 use ormize::permission::{Gates, Permission, ScopeOperation};
 use ormize::read::{ListQuery, Reader};
 use ormize::scope::{merge_where, ScopeCx};
 use ormize::write::{MutationArgs, RawKeys, Writer};
 use ormize::{OrmError, Registry};
+use sea_query::Value as SqlValue;
 use serde_json::{json, Map, Value};
 
 use crate::guards;
-use crate::names::{ErrorType, Failure, FindAllResult, Op, Request};
+use crate::names::{CsvUpload, ErrorType, Failure, FindAllResult, Op, Request};
+use crate::params::coerce_transform_params;
 use crate::queue::{build_queue_map, list_models, Options, Origin, QueueMap, Validation};
 
 /// gqlize's temporalize over an ormize registry and a connection.
@@ -174,10 +179,12 @@ impl Temporalize {
             .models
             .values()
             .any(|m| !m.definition.options.filters.is_empty());
-        let txn = self.begin_rls(&req.context).await?;
-        if let Some(t) = &txn {
+        let txn = self.begin_call(op, &req.context).await?;
+        if let Some((t, rls)) = &txn {
             sc.txn = Some(t.clone());
-            sc.rls_identity = self.options.rls.as_ref().map(|c| c.identity(&req.context));
+            if *rls {
+                sc.rls_identity = self.options.rls.as_ref().map(|c| c.identity(&req.context));
+            }
         }
         let call = Call {
             name,
@@ -187,7 +194,7 @@ impl Temporalize {
         };
         let out = self.dispatch(op, req, &call).await;
         drop(call);
-        if let Some(t) = txn {
+        if let Some((t, _)) = txn {
             match &out {
                 Ok(_) => t.commit().await.map_err(orm)?,
                 Err(_) => {
@@ -198,22 +205,31 @@ impl Temporalize {
         out
     }
 
-    /// Postgres row-level security: one transaction per call, with the
-    /// caller's role and settings.
-    async fn begin_rls(&self, context: &Value) -> Result<Option<Arc<dyn Transaction>>, Failure> {
-        let active = self.pool.backend() == Backend::Postgres
-            && self
-                .registry
-                .models
-                .values()
-                .any(|m| m.definition.options.rls.as_ref().is_some_and(|r| r.enabled));
-        match (&self.options.rls, active) {
-            (Some(config), true) => {
-                let t = config.begin(&*self.pool, context).await.map_err(orm)?;
-                Ok(Some(Arc::from(t)))
-            }
-            _ => Ok(None),
+    /// Whether calls run under Postgres row-level security: an
+    /// [`Options::rls`] configuration on a Postgres pool. No model needs
+    /// `options.rls.enabled` for it: the policies are the database's.
+    pub fn rls_active(&self) -> bool {
+        self.options.rls.is_some() && self.pool.backend() == Backend::Postgres
+    }
+
+    /// The call's transaction, and whether it carries an RLS identity: with
+    /// RLS, every call runs in one transaction with the caller's role and
+    /// settings; without, every write and method (TS `transactional`) runs
+    /// in one plain transaction, so a failed call leaves nothing behind.
+    async fn begin_call(
+        &self,
+        op: Op,
+        context: &Value,
+    ) -> Result<Option<(Arc<dyn Transaction>, bool)>, Failure> {
+        if let (Some(config), true) = (&self.options.rls, self.rls_active()) {
+            let t = config.begin(&*self.pool, context).await.map_err(orm)?;
+            return Ok(Some((Arc::from(t), true)));
         }
+        if op.mutating() || op == Op::InstanceMethod {
+            let t = self.pool.begin().await.map_err(orm)?;
+            return Ok(Some((Arc::from(t), false)));
+        }
+        Ok(None)
     }
 
     async fn dispatch(&self, op: Op, req: &Request, call: &Call<'_>) -> Result<Value, Failure> {
@@ -392,11 +408,19 @@ impl Temporalize {
         Ok((out, count))
     }
 
+    /// A method's connection: the call's transaction when there is one.
+    fn method_conn(&self, call: &Call<'_>) -> Pool {
+        match &call.sc.txn {
+            Some(t) => Arc::new(TxnConn(t.clone())),
+            None => self.pool.clone(),
+        }
+    }
+
     fn writer<'a>(&'a self, call: &'a Call<'_>, args: Value) -> Writer<'a> {
         Writer {
             registry: &self.registry,
             backend: self.pool.backend(),
-            conn: &*self.pool,
+            conn: self.db(call),
             keys: &RawKeys,
             scope: Some(&call.sc),
             args,
@@ -433,8 +457,8 @@ impl Temporalize {
         )
     }
 
-    fn input_object(&self, req: &Request) -> Result<Map<String, Value>, Failure> {
-        match &req.input {
+    fn input_object(input: Option<&Value>) -> Result<Map<String, Value>, Failure> {
+        match input {
             Some(Value::Object(o)) => Ok(o.clone()),
             None | Some(Value::Null) => Ok(Map::new()),
             Some(_) => Err(Failure::caller(
@@ -444,10 +468,115 @@ impl Temporalize {
         }
     }
 
+    /// `select`'s input: relationship verbs only, on relationships the role
+    /// may reach.
+    fn select_input(&self, call: &Call<'_>, input: &Map<String, Value>) -> Result<(), Failure> {
+        for key in input.keys() {
+            let ok = call
+                .m
+                .associations
+                .get(key)
+                .is_some_and(|a| call.gates().relationship(call.name, key, &a.target));
+            if !ok {
+                return Err(forbidden(format!(
+                    "temporalize: select takes relationship verbs only; '{key}' is not a permitted relationship of {}",
+                    call.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// An `update` / `select` entry's guards, the gate aside: a filter (or
+    /// `all`), permitted filter fields, a positive `limit`, and an input the
+    /// role may write (`update`) or relationship verbs only (`select`).
+    fn entry_guards(
+        &self,
+        call: &Call<'_>,
+        op: Op,
+        where_: Option<&Value>,
+        all: bool,
+        limit: Option<&Value>,
+        input: Option<&Value>,
+    ) -> Result<(Map<String, Value>, Option<u64>), Failure> {
+        guards::scoped_mutation(where_, all)?;
+        guards::filter_allowed(call.gates(), call.m, where_, self.options.regex_operators)?;
+        let (limit, _) = guards::pagination(limit, None)?;
+        let input = Self::input_object(input)?;
+        if op == Op::Select {
+            self.select_input(call, &input)?;
+        } else {
+            guards::input_allowed(call.gates(), call.m, &input, true)?;
+        }
+        Ok((input, limit))
+    }
+
+    /// The transform `method` declares (under
+    /// `expose.instanceMethods.mutations`) when the model implements it.
+    fn transform<'m>(&self, call: &Call<'m>, method: &str) -> Option<&'m ExposedMethod> {
+        let decl = call
+            .m
+            .definition
+            .expose
+            .instance_methods
+            .mutations
+            .get(method)?;
+        call.m
+            .methods
+            .transforms
+            .contains_key(method)
+            .then_some(decl)
+    }
+
+    /// One transform's gate and params (TS `coerceTransformParams`): the
+    /// params to run it with.
+    fn transform_params(
+        &self,
+        call: &Call<'_>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Failure> {
+        let decl = self
+            .transform(call, method)
+            .ok_or_else(|| unknown_method(call.name, method))?;
+        if !call.gates().mutation_instance_method(call.name, method) {
+            return Err(forbidden(format!(
+                "temporalize: instance method '{method}' not allowed for {}",
+                call.name
+            )));
+        }
+        coerce_transform_params(decl, params, method).map_err(|e| {
+            Failure::caller(
+                ErrorType::Validation,
+                format!("temporalize: {}.{e}", call.name),
+            )
+        })
+    }
+
+    /// An `apply` bag: every transform gated and its params checked, as the
+    /// `instanceMethod` operation does for one.
+    fn check_apply(
+        &self,
+        call: &Call<'_>,
+        apply: Option<&Map<String, Value>>,
+    ) -> Result<Option<Map<String, Value>>, Failure> {
+        let Some(apply) = apply else {
+            return Ok(None);
+        };
+        let mut out = Map::new();
+        for (method, params) in apply {
+            out.insert(
+                method.clone(),
+                self.transform_params(call, method, params.clone())?,
+            );
+        }
+        Ok(Some(out))
+    }
+
     async fn create(&self, req: &Request, call: &Call<'_>) -> Result<Value, Failure> {
         use ormize::permission::MutationKind;
         self.mutation_gate(call, MutationKind::Create, "create")?;
-        let input = self.input_object(req)?;
+        let input = Self::input_object(req.input.as_ref())?;
         guards::input_allowed(call.gates(), call.m, &input, false)?;
         let args = json!({ "create": [Value::Object(input.clone())] });
         let rows = self
@@ -469,32 +598,14 @@ impl Temporalize {
     async fn update(&self, op: Op, req: &Request, call: &Call<'_>) -> Result<Value, Failure> {
         use ormize::permission::MutationKind;
         self.mutation_gate(call, MutationKind::Update, op.as_str())?;
-        guards::scoped_mutation(req.where_.as_ref(), req.all)?;
-        guards::filter_allowed(
-            call.gates(),
-            call.m,
+        let (input, limit) = self.entry_guards(
+            call,
+            op,
             req.where_.as_ref(),
-            self.options.regex_operators,
+            req.all,
+            req.limit.as_ref(),
+            req.input.as_ref(),
         )?;
-        let (limit, _) = guards::pagination(req.limit.as_ref(), None)?;
-        let input = self.input_object(req)?;
-        if op == Op::Update {
-            guards::input_allowed(call.gates(), call.m, &input, true)?;
-        } else {
-            for key in input.keys() {
-                let ok = call
-                    .m
-                    .associations
-                    .get(key)
-                    .is_some_and(|a| call.gates().relationship(call.name, key, &a.target));
-                if !ok {
-                    return Err(forbidden(format!(
-                        "temporalize: select takes relationship verbs only; '{key}' is not a permitted relationship of {}",
-                        call.name
-                    )));
-                }
-            }
-        }
         let mut entry = json!({
             "where": req.where_.clone().unwrap_or_else(|| json!({})),
             "input": Value::Object(input),
@@ -522,6 +633,11 @@ impl Temporalize {
     }
 
     /// A whole mutation, each entry guarded as its single operation is.
+    ///
+    /// `all` opts one entry out of the filter requirement: an `update` /
+    /// `select` entry carries its own `"all": true`; `Request::all` stands
+    /// for it only in a mutation of one entry (and is refused otherwise, so
+    /// it never reaches entries the caller did not mean).
     async fn mutate(&self, req: &Request, call: &Call<'_>) -> Result<Value, Failure> {
         use ormize::permission::MutationKind;
         let Some(m) = &req.mutation else {
@@ -530,6 +646,26 @@ impl Temporalize {
                 "temporalize: 'mutation' is required",
             ));
         };
+        if !call.gates().mutation(call.name) {
+            return Err(forbidden(format!(
+                "temporalize: mutations not allowed for {}",
+                call.name
+            )));
+        }
+        let entries =
+            m.create.len() + m.update.len() + m.delete.len() + m.restore.len() + m.select.len();
+        if entries == 0 {
+            return Err(Failure::caller(
+                ErrorType::Validation,
+                "temporalize: 'mutation' has no entries",
+            ));
+        }
+        if req.all && entries > 1 {
+            return Err(Failure::caller(
+                ErrorType::Validation,
+                "temporalize: 'all' applies to a mutation of one entry; put \"all\": true on each update / select entry instead",
+            ));
+        }
         let regex = self.options.regex_operators;
         let obj = |v: &Value, what: &str| -> Result<Map<String, Value>, Failure> {
             v.as_object().cloned().ok_or_else(|| {
@@ -539,35 +675,59 @@ impl Temporalize {
                 )
             })
         };
+        let mut checked = MutationArgs {
+            create: m.create.clone(),
+            delete: m.delete.clone(),
+            restore: m.restore.clone(),
+            ..Default::default()
+        };
         for c in &m.create {
             self.mutation_gate(call, MutationKind::Create, "create")?;
             guards::input_allowed(call.gates(), call.m, &obj(c, "create")?, false)?;
         }
-        for u in &m.update {
-            self.mutation_gate(call, MutationKind::Update, "update")?;
-            let where_ = u.get("where");
-            guards::scoped_mutation(where_, req.all)?;
-            guards::filter_allowed(call.gates(), call.m, where_, regex)?;
-            let input = u.get("input").cloned().unwrap_or_else(|| json!({}));
-            guards::input_allowed(call.gates(), call.m, &obj(&input, "update input")?, true)?;
+        for (op, list) in [(Op::Update, &m.update), (Op::Select, &m.select)] {
+            for e in list {
+                self.mutation_gate(call, MutationKind::Update, op.as_str())?;
+                let mut e = obj(e, op.as_str())?;
+                let all = match e.remove("all") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => req.all,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => {
+                        return Err(Failure::caller(
+                            ErrorType::Validation,
+                            "temporalize: an entry's 'all' must be a boolean",
+                        ))
+                    }
+                };
+                self.entry_guards(
+                    call,
+                    op,
+                    e.get("where"),
+                    all,
+                    e.get("limit"),
+                    e.get("input"),
+                )?;
+                match op {
+                    Op::Update => checked.update.push(Value::Object(e)),
+                    _ => checked.select.push(Value::Object(e)),
+                }
+            }
         }
-        for d in &m.delete {
-            self.mutation_gate(call, MutationKind::Delete, "delete")?;
-            guards::scoped_mutation(Some(d), req.all)?;
-            guards::filter_allowed(call.gates(), call.m, Some(d), regex)?;
+        for (kind, what, list) in [
+            (MutationKind::Delete, "delete", &m.delete),
+            (MutationKind::Restore, "restore", &m.restore),
+        ] {
+            for w in list {
+                self.mutation_gate(call, kind, what)?;
+                guards::scoped_mutation(Some(w), req.all)?;
+                guards::filter_allowed(call.gates(), call.m, Some(w), regex)?;
+            }
         }
-        for r in &m.restore {
-            self.mutation_gate(call, MutationKind::Restore, "restore")?;
-            guards::filter_allowed(call.gates(), call.m, Some(r), regex)?;
-        }
-        for s in &m.select {
-            self.mutation_gate(call, MutationKind::Update, "select")?;
-            guards::filter_allowed(call.gates(), call.m, s.get("where"), regex)?;
-        }
-        let args = serde_json::to_value(m).unwrap_or_default();
+        checked.apply = self.check_apply(call, m.apply.as_ref())?;
+        let args = serde_json::to_value(&checked).unwrap_or_default();
         let rows = self
             .writer(call, args)
-            .mutate(call.name, m)
+            .mutate(call.name, &checked)
             .await
             .map_err(orm)?;
         Ok(self.present(call, rows))
@@ -584,6 +744,15 @@ impl Temporalize {
                 "temporalize: 'csv' is required",
             ));
         };
+        // gqlize's CSV gate: the model's `csv: false`, then `mutationCsv`
+        if call.m.definition.csv == Some(Value::Bool(false))
+            || !call.gates().mutation_csv(call.name)
+        {
+            return Err(forbidden(format!(
+                "temporalize: CSV uploads not allowed for {}",
+                call.name
+            )));
+        }
         let regex = self.options.regex_operators;
         let (kind, what) = match upload.op {
             CsvOperation::Create => (MutationKind::Create, "create"),
@@ -601,14 +770,23 @@ impl Temporalize {
                 })?;
                 guards::input_allowed(call.gates(), call.m, &o, upload.op == CsvOperation::Update)?;
             }
+            if upload.op != CsvOperation::Create {
+                // a row matches by its keys: an empty match is every row
+                guards::scoped_mutation(row.where_.as_ref(), false)?;
+            }
             if let Some(w) = &row.where_ {
                 guards::filter_allowed(call.gates(), call.m, Some(w), regex)?;
             }
         }
-        let args = serde_json::to_value(upload).unwrap_or_default();
+        let apply = self.check_apply(call, upload.apply.as_ref())?;
+        let checked = CsvUpload {
+            apply: apply.clone(),
+            ..upload.clone()
+        };
+        let args = serde_json::to_value(&checked).unwrap_or_default();
         let rows = self
             .writer(call, args)
-            .write_csv(call.name, upload.op, &upload.rows)
+            .write_csv(call.name, upload.op, &upload.rows, apply.as_ref())
             .await
             .map_err(|e| {
                 if e.is_plain() {
@@ -689,7 +867,7 @@ impl Temporalize {
             args: Self::method_args(req),
             context: call.sc.context.clone(),
             row: None,
-            conn: self.pool.clone(),
+            conn: self.method_conn(call),
             registry: self.registry.clone(),
         })
         .await
@@ -706,10 +884,9 @@ impl Temporalize {
             return Err(unknown_method(call.name, method));
         }
         let id = self.require_id(call, req)?;
-        let exposed = &call.m.definition.expose.instance_methods;
-        let transform = exposed.mutations.contains_key(method)
-            && call.m.methods.transforms.contains_key(method);
-        if transform {
+        if self.transform(call, method).is_some() {
+            // TS order: the method's gate, then read-only and the update
+            // gate, then the params against the declared args
             if !call.gates().mutation_instance_method(call.name, method) {
                 return Err(forbidden(format!(
                     "temporalize: instance method '{method}' not allowed for {}",
@@ -718,10 +895,12 @@ impl Temporalize {
             }
             guards::writable(self.options.read_only)?;
             self.mutation_gate(call, MutationKind::Update, "update")?;
+            // scheduling the activity is itself the ask
             let params = match &req.args {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Value::Bool(true),
                 Some(v) => v.clone(),
             };
+            let params = self.transform_params(call, method, params)?;
             let mut apply = Map::new();
             apply.insert(method.to_string(), params);
             let entry = json!({
@@ -782,11 +961,46 @@ impl Temporalize {
             args: Self::method_args(req),
             context: call.sc.context.clone(),
             row: Some(row),
-            conn: self.pool.clone(),
+            conn: self.method_conn(call),
             registry: self.registry.clone(),
         })
         .await
         .map_err(orm)
+    }
+}
+
+/// The call's transaction as a [`Pool`], for [`MethodCall::conn`]: what a
+/// method runs is part of the call (and, with RLS, runs as the caller).
+struct TxnConn(Arc<dyn Transaction>);
+
+impl Connection for TxnConn {
+    fn backend(&self) -> Backend {
+        self.0.backend()
+    }
+    fn query<'a>(
+        &'a self,
+        stmt: Stmt,
+        columns: &'a [ColumnSpec],
+    ) -> BoxFut<'a, Result<Vec<Vec<SqlValue>>, OrmError>> {
+        self.0.query(stmt, columns)
+    }
+    fn execute<'a>(&'a self, stmt: Stmt) -> BoxFut<'a, Result<ExecResult, OrmError>> {
+        self.0.execute(stmt)
+    }
+    fn begin<'a>(&'a self) -> BoxFut<'a, Result<Box<dyn Transaction>, OrmError>> {
+        self.0.begin()
+    }
+    fn in_transaction(&self) -> bool {
+        self.0.in_transaction()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.0.as_any()
+    }
+    fn for_reads(&self) -> &dyn Connection {
+        self.0.for_reads()
+    }
+    fn for_writes(&self) -> &dyn Connection {
+        self.0.for_writes()
     }
 }
 

@@ -11,6 +11,12 @@
 //!   pagination, permitted filter / order / input fields, scoped bulk
 //!   writes), the caller's row scope, then ormize's reader or writer. Results
 //!   are projected to the fields the caller may read.
+//! - Twelve operations ([`Op`]): TS temporalize's ten (`create`, `findAll`,
+//!   `findOne`, `findByPk`, `count`, `update`, `destroy`, `select`,
+//!   `classMethod`, `instanceMethod`), plus `mutate` (a whole mutation) and
+//!   `csv` (a CSV upload's planned rows), which execute the writes an ormize
+//!   `MutationPlugin` handed off. Each entry or row is guarded as its single
+//!   operation would be.
 //! - With the `temporal` feature, [`temporal`] wraps it: one activity per
 //!   operation (`temporalize.create`, ...), the generic workflows
 //!   (`createWorkflow`, ...), per-queue registration and a client.
@@ -26,12 +32,16 @@
 pub mod engine;
 pub mod guards;
 pub mod names;
+pub mod params;
 pub mod queue;
 #[cfg(feature = "temporal")]
 pub mod temporal;
 
 pub use engine::Temporalize;
-pub use names::{CsvUpload, ErrorType, Failure, FindAllResult, Op, Request, SortEntry};
+pub use names::{
+    ActivityConfig, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request, RetryConfig,
+    SortEntry, WireDuration,
+};
 pub use queue::{
     build_queue_map, list_models, resolve_queue_name, Options, Origin, QueueMap, ValidateFn,
     Validation,
