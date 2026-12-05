@@ -1,0 +1,48 @@
+[package]
+name = "temporalize"
+description = "A Rust port of gqlize's temporalize: Temporal activities, generic workflows, per-model task queues and a client generated from an ormize registry. No GraphQL."
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/Azerothian/temporalize-rs"
+publish = false
+
+[features]
+default = ["sqlite", "temporal"]
+sqlite = ["ormize/sqlite"]
+postgres = ["ormize/postgres"]
+# The Temporal half: activities, workflows, workers and the client. Without
+# it, `Temporalize` still runs every operation in-process.
+temporal = [
+    "dep:temporalio-sdk",
+    "dep:temporalio-client",
+    "dep:temporalio-common",
+    "dep:temporalio-macros",
+    "dep:temporalio-workflow",
+    "dep:futures",
+    "dep:uuid",
+    "dep:anyhow",
+]
+
+[dependencies]
+ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "41e534ad5839e599af38ed994f8bb538f80cb7c2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tracing = "0.1"
+temporalio-sdk = { version = "1.3", optional = true }
+temporalio-client = { version = "1.3", optional = true }
+temporalio-common = { version = "1.3", optional = true }
+temporalio-macros = { version = "1.3", optional = true }
+# the activity / workflow macros expand to paths in these
+temporalio-workflow = { version = "1.3", optional = true }
+futures = { version = "0.3", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+anyhow = { version = "1", optional = true }
+
+[dev-dependencies]
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros", "sqlx-sqlite", "with-json"] }
+tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints.clippy]
+await_holding_lock = "deny"

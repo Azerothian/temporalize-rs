@@ -1,0 +1,105 @@
+# temporalize-rs
+
+A Rust port of [gqlize](https://github.com/Azerothian/gqlize)'s
+`packages/temporalize`: [Temporal](https://temporal.io) activities, generic
+workflows, per-model task queues and a client, generated from an
+[ormize-rs](https://github.com/Azerothian/ormize-rs) registry. No GraphQL: it
+drives the same model layer [gqlize-rs](https://github.com/Azerothian/gqlize-rs)
+does, so reads, writes, hooks, permission gates and row scopes agree.
+
+```rust
+use std::sync::Arc;
+use temporalize::{Op, Options, Request, Temporalize};
+
+let engine = Arc::new(Temporalize::new(
+    Arc::new(models.registry()?),
+    ormize::adapter::sea_orm::pool(db),
+    Options::default()
+        .queue_prefix("myapp")
+        .resolve_permission(|ctx| permission_for_role(ctx)),
+));
+
+// in-process
+engine.run(Op::Create, &Request::new("Task", ctx).input(json!({"name": "alpha"}))).await?;
+
+// a worker per queue (`myapp.postgres.Task`, ...)
+temporalize::temporal::register(&mut worker_options, engine.clone(), queue, false)?;
+
+// a client: the operation's workflow on the model's queue
+let t = temporalize::temporal::TemporalizeClient::new(client, engine.queue_map().clone());
+t.run(Op::FindAll, Request::new("Task", ctx).where_(json!({"done": {"eq": false}})).limit(10), None).await?;
+```
+
+## Operations
+
+| Op | Engine call |
+| --- | --- |
+| `create` | writer create (input fields checked against `mutationCreateInput`) |
+| `findAll` | scoped list + count → `{total, rows}` |
+| `findOne` / `findByPk` | scoped list, first row or `null` |
+| `count` | scoped count |
+| `update` | writer update (`where` required unless `all: true`) |
+| `destroy` | writer delete (`where` required unless `all: true`) |
+| `select` | relationship verbs on the matched rows, gated as an update |
+| `classMethod` | the model's class method (`mutationClassMethods`) |
+| `instanceMethod` | a transform (`expose.instanceMethods.mutations`) through the update path's `apply`; any other instance method on the loaded row |
+
+Every request carries a `context` (the caller). Guards, as in TS: context
+required (no `context.transaction`); pagination; every filter / order field
+must be a real, permitted field and every filter operator on the allow-list
+(regex operators only with `regex_operators`); no relationship quantifiers
+from callers; scoped bulk writes; `read_only`. Results are projected to the
+fields the caller may read. A model the caller may not see fails as unknown.
+
+Caller errors are `Failure`s with an `ErrorType`
+(`TemporalizeForbidden`, ...) and become **non-retryable**
+`ApplicationFailure`s; database errors stay retryable.
+
+## Contexts through workflows, and request hooks
+
+An app workflow carries the caller's context in its input and hands it to a
+`ModelProxy`, which attaches it to every activity it schedules (on the
+model's queue):
+
+```rust
+let notes = ModelProxy::new("Note", input.context).on_queue(input.queue);
+notes.create(ctx, json!({"text": "hi"})).await?;
+```
+
+`Options::validate` adds request hooks. They run first on every call (before
+the context check, the model lookup and the queue check) with the operation,
+the request and its `Origin` (queue, namespace, workflow id / type, activity
+type), and return the request to run (e.g. with a verified context in place
+of the one the workflow carried) or a `Failure` to refuse it. Workflow input
+is data anyone who can start a workflow can write: verify contexts here.
+
+## Differences from TS temporalize
+
+- **Activity names.** TS registers one activity per model (`Task.create`).
+  The Rust SDK registers activities by compile-time name, so there is one
+  per operation (`temporalize.create`) and the request names the model.
+  Queues are still per model, and a worker refuses models its queue does not
+  host. Workflow names match TS (`createWorkflow`, ...).
+- **No Zod.** Input is checked field by field against the permission's input
+  gates; an unknown or denied key is an error rather than silently stripped.
+- **Stricter filters.** An unknown filter / order field is refused even
+  without a permission.
+- **Row-level security.** With `Options::rls` on Postgres, each call runs in
+  one transaction with the caller's role and settings.
+
+## Caveats (as TS)
+
+- Activities are at-least-once: a create that times out after writing is
+  retried. Pass a stable workflow id, or enforce an idempotency key.
+- Transactions span one activity; across activities it is a saga.
+
+## Tests
+
+```sh
+cargo test                       # the engine, on SQLite
+TEMPORAL_ADDRESS=localhost:7233 TEMPORAL_NAMESPACE=default cargo test --test temporal
+```
+
+## License
+
+MIT

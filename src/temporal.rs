@@ -1,0 +1,589 @@
+//! The Temporal half (feature `temporal`): one activity per operation, the
+//! generic workflows, worker registration and a client.
+//!
+//! - **Activities** `temporalize.<op>` ([`TemporalizeActivities`]) take a
+//!   [`Request`] and return JSON. A caller error is a non-retryable
+//!   `ApplicationFailure` whose type is the [`ErrorType`] name; a database
+//!   error is retryable.
+//! - **Workflows** `<op>Workflow` (TS names: `createWorkflow`,
+//!   `findAllWorkflow`, ...) run their one activity on the model's queue.
+//!   Write your own workflows for real orchestration, calling the activities
+//!   (`TemporalizeActivities::create`, ...) directly.
+//! - [`register`] puts both on a worker for one queue;
+//!   [`TemporalizeClient`] runs an operation's workflow on the model's queue.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_common::error::ApplicationFailure;
+use temporalio_macros::{activities, workflow, workflow_methods};
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_sdk::{
+    ActivityExecutionError, ActivityOptions, WorkerOptions, WorkflowContext, WorkflowContextView,
+    WorkflowResult,
+};
+
+use crate::engine::Temporalize;
+use crate::names::{ErrorType, Failure, Op, Request};
+use crate::queue::{Origin, QueueMap};
+
+/// How long one activity may run (TS `DEFAULT_ACTIVITY_OPTIONS`).
+pub const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn to_activity_error(f: Failure) -> ActivityError {
+    let source = anyhow::anyhow!(f.message.clone());
+    let failure = match f.kind {
+        Some(k) => ApplicationFailure::builder(source)
+            .type_name(k.as_str().to_owned())
+            .non_retryable(true)
+            .build(),
+        None => ApplicationFailure::builder(source).build(),
+    };
+    ActivityError::from(failure)
+}
+
+/// The activities for one task queue: every operation, refusing models the
+/// queue does not host.
+pub struct TemporalizeActivities {
+    engine: Arc<Temporalize>,
+    queue: String,
+}
+
+impl TemporalizeActivities {
+    pub fn new(engine: Arc<Temporalize>, queue: impl Into<String>) -> Self {
+        TemporalizeActivities {
+            engine,
+            queue: queue.into(),
+        }
+    }
+
+    async fn run(
+        &self,
+        ctx: &ActivityContext,
+        op: Op,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        let info = ctx.info();
+        let origin = Origin {
+            queue: Some(self.queue.clone()),
+            namespace: Some(info.namespace.clone()),
+            workflow_id: info.workflow_id.clone(),
+            workflow_run_id: info.workflow_run_id.clone(),
+            workflow_type: info.workflow_type.clone(),
+            activity_type: Some(info.activity_type.clone()),
+        };
+        self.engine
+            .run_from(origin, op, req)
+            .await
+            .map_err(to_activity_error)
+    }
+}
+
+#[activities]
+impl TemporalizeActivities {
+    #[activity(name = "temporalize.create")]
+    pub async fn create(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Create, req).await
+    }
+
+    #[activity(name = "temporalize.findAll")]
+    pub async fn find_all(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::FindAll, req).await
+    }
+
+    #[activity(name = "temporalize.findOne")]
+    pub async fn find_one(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::FindOne, req).await
+    }
+
+    #[activity(name = "temporalize.findByPk")]
+    pub async fn find_by_pk(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::FindByPk, req).await
+    }
+
+    #[activity(name = "temporalize.count")]
+    pub async fn count(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Count, req).await
+    }
+
+    #[activity(name = "temporalize.update")]
+    pub async fn update(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Update, req).await
+    }
+
+    #[activity(name = "temporalize.destroy")]
+    pub async fn destroy(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Destroy, req).await
+    }
+
+    #[activity(name = "temporalize.select")]
+    pub async fn select(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Select, req).await
+    }
+
+    #[activity(name = "temporalize.classMethod")]
+    pub async fn class_method(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::ClassMethod, req).await
+    }
+
+    #[activity(name = "temporalize.instanceMethod")]
+    pub async fn instance_method(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::InstanceMethod, req).await
+    }
+}
+
+/// One generic workflow per operation: run its activity, return its result.
+macro_rules! generic_workflow {
+    ($ty:ident, $name:literal, $activity:path) => {
+        #[doc = concat!("`", $name, "`: runs `", stringify!($activity), "` once.")]
+        #[workflow]
+        pub struct $ty {
+            req: Request,
+        }
+
+        #[workflow_methods]
+        impl $ty {
+            #[init]
+            fn new(_ctx: &WorkflowContextView, req: Request) -> Self {
+                Self { req }
+            }
+
+            #[run(name = $name)]
+            pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
+                let req = ctx.state(|s| s.req.clone());
+                let out = ctx
+                    .execute_activity(
+                        $activity,
+                        req,
+                        ActivityOptions::start_to_close_timeout(ACTIVITY_TIMEOUT),
+                    )
+                    .await?;
+                Ok(out)
+            }
+        }
+    };
+}
+
+generic_workflow!(
+    CreateWorkflow,
+    "createWorkflow",
+    TemporalizeActivities::create
+);
+generic_workflow!(
+    FindAllWorkflow,
+    "findAllWorkflow",
+    TemporalizeActivities::find_all
+);
+generic_workflow!(
+    FindOneWorkflow,
+    "findOneWorkflow",
+    TemporalizeActivities::find_one
+);
+generic_workflow!(
+    FindByPkWorkflow,
+    "findByPkWorkflow",
+    TemporalizeActivities::find_by_pk
+);
+generic_workflow!(CountWorkflow, "countWorkflow", TemporalizeActivities::count);
+generic_workflow!(
+    UpdateWorkflow,
+    "updateWorkflow",
+    TemporalizeActivities::update
+);
+generic_workflow!(
+    DestroyWorkflow,
+    "destroyWorkflow",
+    TemporalizeActivities::destroy
+);
+generic_workflow!(
+    SelectWorkflow,
+    "selectWorkflow",
+    TemporalizeActivities::select
+);
+generic_workflow!(
+    ClassMethodWorkflow,
+    "classMethodWorkflow",
+    TemporalizeActivities::class_method
+);
+generic_workflow!(
+    InstanceMethodWorkflow,
+    "instanceMethodWorkflow",
+    TemporalizeActivities::instance_method
+);
+
+/// A model's operations from workflow code (TS `createModelProxy`), with the
+/// caller's context attached to every call. The context travels in the
+/// activity's request, so it reaches the request hooks
+/// ([`crate::Options::validate`]) and the permission gate on the worker.
+///
+/// ```ignore
+/// #[run]
+/// pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
+///     let (input, caller) = ctx.state(|s| (s.input.clone(), s.context.clone()));
+///     let items = ModelProxy::new("Item", caller.clone()).on_queue("parton.postgres.Item");
+///     let created = items.create(ctx, json!({"name": input.name})).await?;
+///     let grants = ModelProxy::new("Grant", caller).on_queue("parton.postgres.Grant");
+///     grants.create(ctx, json!({"itemId": created[0]["id"]})).await?;
+///     Ok(created)
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ModelProxy {
+    model: String,
+    context: Value,
+    options: ActivityOptions,
+}
+
+// `ActivityExecutionError` is the SDK's own (large) error, returned as is so
+// `?` converts it into a `WorkflowResult`; the SDK allows the lint too
+#[allow(clippy::result_large_err)]
+impl ModelProxy {
+    /// `model`'s operations for the caller `context`, on the workflow's own
+    /// task queue (see [`Self::on_queue`]) with a [`ACTIVITY_TIMEOUT`].
+    pub fn new(model: impl Into<String>, context: Value) -> Self {
+        ModelProxy {
+            model: model.into(),
+            context,
+            options: ActivityOptions::start_to_close_timeout(ACTIVITY_TIMEOUT),
+        }
+    }
+
+    /// From a [`QueueMap`]: on the model's queue. `None` for a model the
+    /// map does not know.
+    pub fn from_queue_map(map: &QueueMap, model: &str, context: Value) -> Option<Self> {
+        let queue = map.queue_for(model)?.to_string();
+        Some(Self::new(model, context).on_queue(queue))
+    }
+
+    /// Schedule the activities on `queue` (the model's queue, when the
+    /// workflow runs elsewhere).
+    pub fn on_queue(mut self, queue: impl Into<String>) -> Self {
+        self.options.task_queue = Some(queue.into());
+        self
+    }
+
+    /// Replace the activity options (timeouts, retry policy). The queue set
+    /// by [`Self::on_queue`] is kept unless `options` names one.
+    pub fn options(mut self, mut options: ActivityOptions) -> Self {
+        if options.task_queue.is_none() {
+            options.task_queue = self.options.task_queue.take();
+        }
+        self.options = options;
+        self
+    }
+
+    /// A request for this model and context, to fill in.
+    pub fn request(&self) -> Request {
+        Request::new(self.model.clone(), self.context.clone())
+    }
+
+    /// Run `op`. The request's model and context are this proxy's,
+    /// whatever `req` carried.
+    pub async fn run<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        op: Op,
+        req: Request,
+    ) -> Result<Value, ActivityExecutionError> {
+        let req = Request {
+            model: self.model.clone(),
+            context: self.context.clone(),
+            ..req
+        };
+        let o = self.options.clone();
+        match op {
+            Op::Create => {
+                ctx.execute_activity(TemporalizeActivities::create, req, o)
+                    .await
+            }
+            Op::FindAll => {
+                ctx.execute_activity(TemporalizeActivities::find_all, req, o)
+                    .await
+            }
+            Op::FindOne => {
+                ctx.execute_activity(TemporalizeActivities::find_one, req, o)
+                    .await
+            }
+            Op::FindByPk => {
+                ctx.execute_activity(TemporalizeActivities::find_by_pk, req, o)
+                    .await
+            }
+            Op::Count => {
+                ctx.execute_activity(TemporalizeActivities::count, req, o)
+                    .await
+            }
+            Op::Update => {
+                ctx.execute_activity(TemporalizeActivities::update, req, o)
+                    .await
+            }
+            Op::Destroy => {
+                ctx.execute_activity(TemporalizeActivities::destroy, req, o)
+                    .await
+            }
+            Op::Select => {
+                ctx.execute_activity(TemporalizeActivities::select, req, o)
+                    .await
+            }
+            Op::ClassMethod => {
+                ctx.execute_activity(TemporalizeActivities::class_method, req, o)
+                    .await
+            }
+            Op::InstanceMethod => {
+                ctx.execute_activity(TemporalizeActivities::instance_method, req, o)
+                    .await
+            }
+        }
+    }
+
+    pub async fn create<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        input: Value,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(ctx, Op::Create, self.request().input(input)).await
+    }
+
+    pub async fn find_all<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        req: Request,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(ctx, Op::FindAll, req).await
+    }
+
+    pub async fn find_by_pk<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        id: Value,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(ctx, Op::FindByPk, self.request().id(id)).await
+    }
+
+    pub async fn update<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        where_: Value,
+        input: Value,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(ctx, Op::Update, self.request().where_(where_).input(input))
+            .await
+    }
+
+    pub async fn destroy<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        where_: Value,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(ctx, Op::Destroy, self.request().where_(where_))
+            .await
+    }
+
+    pub async fn class_method<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        method: &str,
+        args: Option<Value>,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(ctx, Op::ClassMethod, self.request().method(method, args))
+            .await
+    }
+
+    pub async fn instance_method<W>(
+        &self,
+        ctx: &WorkflowContext<W>,
+        id: Value,
+        method: &str,
+        args: Option<Value>,
+    ) -> Result<Value, ActivityExecutionError> {
+        self.run(
+            ctx,
+            Op::InstanceMethod,
+            self.request().id(id).method(method, args),
+        )
+        .await
+    }
+}
+
+/// Register the activities for `queue` and, unless `activities_only`, the
+/// generic workflows, on a worker polling `queue`.
+pub fn register(
+    opts: &mut WorkerOptions,
+    engine: Arc<Temporalize>,
+    queue: &str,
+    activities_only: bool,
+) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
+    opts.register_activities(TemporalizeActivities::new(engine, queue));
+    if !activities_only {
+        opts.register_workflow::<CreateWorkflow>()?;
+        opts.register_workflow::<FindAllWorkflow>()?;
+        opts.register_workflow::<FindOneWorkflow>()?;
+        opts.register_workflow::<FindByPkWorkflow>()?;
+        opts.register_workflow::<CountWorkflow>()?;
+        opts.register_workflow::<UpdateWorkflow>()?;
+        opts.register_workflow::<DestroyWorkflow>()?;
+        opts.register_workflow::<SelectWorkflow>()?;
+        opts.register_workflow::<ClassMethodWorkflow>()?;
+        opts.register_workflow::<InstanceMethodWorkflow>()?;
+    }
+    Ok(())
+}
+
+/// Runs operations as workflows on each model's queue. Built from a
+/// [`QueueMap`], so a client process needs no registry and no database.
+#[derive(Clone)]
+pub struct TemporalizeClient {
+    client: Client,
+    queue_map: QueueMap,
+    id_prefix: String,
+}
+
+/// A failed client call. `kind` is set when the activity failed with a
+/// caller error ([`ErrorType`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientError {
+    pub kind: Option<ErrorType>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+const ALL_KINDS: [ErrorType; 7] = [
+    ErrorType::ContextMissing,
+    ErrorType::UnknownModel,
+    ErrorType::UnknownMethod,
+    ErrorType::Forbidden,
+    ErrorType::Validation,
+    ErrorType::NotFound,
+    ErrorType::UnscopedMutation,
+];
+
+fn client_error(e: impl std::fmt::Debug + std::fmt::Display) -> ClientError {
+    // the failure chain (workflow → activity → application failure) carries
+    // the application failure's type name
+    let chain = format!("{e:?}");
+    ClientError {
+        kind: ALL_KINDS.into_iter().find(|k| chain.contains(k.as_str())),
+        message: e.to_string(),
+    }
+}
+
+impl TemporalizeClient {
+    pub fn new(client: Client, queue_map: QueueMap) -> Self {
+        TemporalizeClient {
+            client,
+            queue_map,
+            id_prefix: "temporalize-".into(),
+        }
+    }
+
+    /// Prepended to generated workflow ids (default `temporalize-`).
+    pub fn workflow_id_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.id_prefix = prefix.into();
+        self
+    }
+
+    pub fn queue_map(&self) -> &QueueMap {
+        &self.queue_map
+    }
+
+    /// Run `op` and wait for its result. `workflow_id`: a stable id makes a
+    /// retried call deduplicate (a create's activity is at-least-once).
+    pub async fn run(
+        &self,
+        op: Op,
+        req: Request,
+        workflow_id: Option<String>,
+    ) -> Result<Value, ClientError> {
+        let queue = self
+            .queue_map
+            .queue_for(&req.model)
+            .ok_or_else(|| ClientError {
+                kind: Some(ErrorType::UnknownModel),
+                message: format!("temporalize: no task queue for model '{}'", req.model),
+            })?
+            .to_string();
+        let id = workflow_id.unwrap_or_else(|| {
+            format!(
+                "{}{}-{}-{}",
+                self.id_prefix,
+                req.model,
+                op.as_str(),
+                uuid::Uuid::new_v4()
+            )
+        });
+        let opts = WorkflowStartOptions::new(queue.as_str(), id.as_str()).build();
+        macro_rules! go {
+            ($wf:ident) => {{
+                let handle = self
+                    .client
+                    .start_workflow($wf::run, req, opts)
+                    .await
+                    .map_err(client_error)?;
+                handle
+                    .get_result(WorkflowGetResultOptions::default())
+                    .await
+                    .map_err(client_error)
+            }};
+        }
+        match op {
+            Op::Create => go!(CreateWorkflow),
+            Op::FindAll => go!(FindAllWorkflow),
+            Op::FindOne => go!(FindOneWorkflow),
+            Op::FindByPk => go!(FindByPkWorkflow),
+            Op::Count => go!(CountWorkflow),
+            Op::Update => go!(UpdateWorkflow),
+            Op::Destroy => go!(DestroyWorkflow),
+            Op::Select => go!(SelectWorkflow),
+            Op::ClassMethod => go!(ClassMethodWorkflow),
+            Op::InstanceMethod => go!(InstanceMethodWorkflow),
+        }
+    }
+}
