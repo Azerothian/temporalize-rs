@@ -31,7 +31,7 @@ pub mod queue;
 pub mod temporal;
 
 pub use engine::Temporalize;
-pub use names::{ErrorType, Failure, FindAllResult, Op, Request, SortEntry};
+pub use names::{CsvUpload, ErrorType, Failure, FindAllResult, Op, Request, SortEntry};
 pub use queue::{
     build_queue_map, list_models, resolve_queue_name, Options, Origin, QueueMap, ValidateFn,
     Validation,

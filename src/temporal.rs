@@ -164,6 +164,24 @@ impl TemporalizeActivities {
         self.run(&ctx, Op::ClassMethod, req).await
     }
 
+    #[activity(name = "temporalize.mutate")]
+    pub async fn mutate(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Mutate, req).await
+    }
+
+    #[activity(name = "temporalize.csv")]
+    pub async fn csv(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        req: Request,
+    ) -> Result<Value, ActivityError> {
+        self.run(&ctx, Op::Csv, req).await
+    }
+
     #[activity(name = "temporalize.instanceMethod")]
     pub async fn instance_method(
         self: Arc<Self>,
@@ -247,6 +265,12 @@ generic_workflow!(
     "classMethodWorkflow",
     TemporalizeActivities::class_method
 );
+generic_workflow!(
+    MutateWorkflow,
+    "mutateWorkflow",
+    TemporalizeActivities::mutate
+);
+generic_workflow!(CsvWorkflow, "csvWorkflow", TemporalizeActivities::csv);
 generic_workflow!(
     InstanceMethodWorkflow,
     "instanceMethodWorkflow",
@@ -374,6 +398,14 @@ impl ModelProxy {
                 ctx.execute_activity(TemporalizeActivities::instance_method, req, o)
                     .await
             }
+            Op::Mutate => {
+                ctx.execute_activity(TemporalizeActivities::mutate, req, o)
+                    .await
+            }
+            Op::Csv => {
+                ctx.execute_activity(TemporalizeActivities::csv, req, o)
+                    .await
+            }
         }
     }
 
@@ -466,6 +498,8 @@ pub fn register(
         opts.register_workflow::<SelectWorkflow>()?;
         opts.register_workflow::<ClassMethodWorkflow>()?;
         opts.register_workflow::<InstanceMethodWorkflow>()?;
+        opts.register_workflow::<MutateWorkflow>()?;
+        opts.register_workflow::<CsvWorkflow>()?;
     }
     Ok(())
 }
@@ -505,13 +539,20 @@ const ALL_KINDS: [ErrorType; 7] = [
     ErrorType::UnscopedMutation,
 ];
 
-fn client_error(e: impl std::fmt::Debug + std::fmt::Display) -> ClientError {
+fn client_error<E: std::error::Error + 'static>(e: E) -> ClientError {
     // the failure chain (workflow → activity → application failure) carries
-    // the application failure's type name
+    // the application failure's type name; its innermost message is the
+    // useful one
     let chain = format!("{e:?}");
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        message = s.to_string();
+        source = s.source();
+    }
     ClientError {
         kind: ALL_KINDS.into_iter().find(|k| chain.contains(k.as_str())),
-        message: e.to_string(),
+        message,
     }
 }
 
@@ -584,6 +625,8 @@ impl TemporalizeClient {
             Op::Select => go!(SelectWorkflow),
             Op::ClassMethod => go!(ClassMethodWorkflow),
             Op::InstanceMethod => go!(InstanceMethodWorkflow),
+            Op::Mutate => go!(MutateWorkflow),
+            Op::Csv => go!(CsvWorkflow),
         }
     }
 }

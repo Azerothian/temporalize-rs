@@ -166,6 +166,9 @@ impl Temporalize {
         }
         let mut sc = ScopeCx::new(permission.clone(), req.context.clone());
         sc.on_miss = self.options.on_scope_miss;
+        // temporalize executes writes: a mutation plugin on the registry
+        // (which may have handed this one off) must not take it again
+        sc.direct = true;
         sc.filters = self
             .registry
             .models
@@ -254,6 +257,8 @@ impl Temporalize {
             }
             Op::Create => self.create(req, call).await,
             Op::Update | Op::Select => self.update(op, req, call).await,
+            Op::Mutate => self.mutate(req, call).await,
+            Op::Csv => self.csv(req, call).await,
             Op::Destroy => self.destroy(req, call).await,
             Op::ClassMethod => self.class_method(req, call).await,
             Op::InstanceMethod => self.instance_method(req, call).await,
@@ -513,6 +518,109 @@ impl Temporalize {
             .mutate(call.name, &margs)
             .await
             .map_err(orm)?;
+        Ok(self.present(call, rows))
+    }
+
+    /// A whole mutation, each entry guarded as its single operation is.
+    async fn mutate(&self, req: &Request, call: &Call<'_>) -> Result<Value, Failure> {
+        use ormize::permission::MutationKind;
+        let Some(m) = &req.mutation else {
+            return Err(Failure::caller(
+                ErrorType::Validation,
+                "temporalize: 'mutation' is required",
+            ));
+        };
+        let regex = self.options.regex_operators;
+        let obj = |v: &Value, what: &str| -> Result<Map<String, Value>, Failure> {
+            v.as_object().cloned().ok_or_else(|| {
+                Failure::caller(
+                    ErrorType::Validation,
+                    format!("temporalize: a {what} entry must be an object"),
+                )
+            })
+        };
+        for c in &m.create {
+            self.mutation_gate(call, MutationKind::Create, "create")?;
+            guards::input_allowed(call.gates(), call.m, &obj(c, "create")?, false)?;
+        }
+        for u in &m.update {
+            self.mutation_gate(call, MutationKind::Update, "update")?;
+            let where_ = u.get("where");
+            guards::scoped_mutation(where_, req.all)?;
+            guards::filter_allowed(call.gates(), call.m, where_, regex)?;
+            let input = u.get("input").cloned().unwrap_or_else(|| json!({}));
+            guards::input_allowed(call.gates(), call.m, &obj(&input, "update input")?, true)?;
+        }
+        for d in &m.delete {
+            self.mutation_gate(call, MutationKind::Delete, "delete")?;
+            guards::scoped_mutation(Some(d), req.all)?;
+            guards::filter_allowed(call.gates(), call.m, Some(d), regex)?;
+        }
+        for r in &m.restore {
+            self.mutation_gate(call, MutationKind::Restore, "restore")?;
+            guards::filter_allowed(call.gates(), call.m, Some(r), regex)?;
+        }
+        for s in &m.select {
+            self.mutation_gate(call, MutationKind::Update, "select")?;
+            guards::filter_allowed(call.gates(), call.m, s.get("where"), regex)?;
+        }
+        let args = serde_json::to_value(m).unwrap_or_default();
+        let rows = self
+            .writer(call, args)
+            .mutate(call.name, m)
+            .await
+            .map_err(orm)?;
+        Ok(self.present(call, rows))
+    }
+
+    /// A CSV upload's rows, each guarded as its operation is, written in one
+    /// transaction.
+    async fn csv(&self, req: &Request, call: &Call<'_>) -> Result<Value, Failure> {
+        use ormize::csv::CsvOperation;
+        use ormize::permission::MutationKind;
+        let Some(upload) = &req.csv else {
+            return Err(Failure::caller(
+                ErrorType::Validation,
+                "temporalize: 'csv' is required",
+            ));
+        };
+        let regex = self.options.regex_operators;
+        let (kind, what) = match upload.op {
+            CsvOperation::Create => (MutationKind::Create, "create"),
+            CsvOperation::Update => (MutationKind::Update, "update"),
+            CsvOperation::Delete => (MutationKind::Delete, "delete"),
+        };
+        self.mutation_gate(call, kind, what)?;
+        for (_, row) in &upload.rows {
+            if let Some(input) = &row.input {
+                let o = input.as_object().cloned().ok_or_else(|| {
+                    Failure::caller(
+                        ErrorType::Validation,
+                        "temporalize: a CSV row's input must be an object",
+                    )
+                })?;
+                guards::input_allowed(call.gates(), call.m, &o, upload.op == CsvOperation::Update)?;
+            }
+            if let Some(w) = &row.where_ {
+                guards::filter_allowed(call.gates(), call.m, Some(w), regex)?;
+            }
+        }
+        let args = serde_json::to_value(upload).unwrap_or_default();
+        let rows = self
+            .writer(call, args)
+            .write_csv(call.name, upload.op, &upload.rows)
+            .await
+            .map_err(|e| {
+                if e.is_plain() {
+                    orm(ormize::OrmError::msg(e.message))
+                } else {
+                    let row = e.row.map(|r| format!("row {r}: ")).unwrap_or_default();
+                    Failure::caller(
+                        ErrorType::Validation,
+                        format!("temporalize: {row}{} ({})", e.message, e.code),
+                    )
+                }
+            })?;
         Ok(self.present(call, rows))
     }
 

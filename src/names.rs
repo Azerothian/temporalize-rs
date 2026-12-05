@@ -25,10 +25,17 @@ pub enum Op {
     Select,
     ClassMethod,
     InstanceMethod,
+    /// A whole gqlize mutation (`create` / `update` / `delete` / `restore` /
+    /// `select` entries and `apply`), as an ormize `MutationPlugin` hands it
+    /// off ([`Request::mutation`]).
+    Mutate,
+    /// A CSV upload's planned rows ([`Request::csv`]), as an ormize
+    /// `MutationPlugin` hands them off.
+    Csv,
 }
 
 impl Op {
-    pub const ALL: [Op; 10] = [
+    pub const ALL: [Op; 12] = [
         Op::Create,
         Op::FindAll,
         Op::FindOne,
@@ -39,6 +46,8 @@ impl Op {
         Op::Select,
         Op::ClassMethod,
         Op::InstanceMethod,
+        Op::Mutate,
+        Op::Csv,
     ];
 
     /// `"findAll"`
@@ -54,6 +63,8 @@ impl Op {
             Op::Select => "select",
             Op::ClassMethod => "classMethod",
             Op::InstanceMethod => "instanceMethod",
+            Op::Mutate => "mutate",
+            Op::Csv => "csv",
         }
     }
 
@@ -71,7 +82,13 @@ impl Op {
     pub fn mutating(self) -> bool {
         matches!(
             self,
-            Op::Create | Op::Update | Op::Destroy | Op::Select | Op::ClassMethod
+            Op::Create
+                | Op::Update
+                | Op::Destroy
+                | Op::Select
+                | Op::ClassMethod
+                | Op::Mutate
+                | Op::Csv
         )
     }
 }
@@ -187,6 +204,20 @@ pub struct Request {
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
+    /// `mutate`: the mutation's entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation: Option<ormize::write::MutationArgs>,
+    /// `csv`: the upload's operation and planned rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csv: Option<CsvUpload>,
+}
+
+/// A CSV upload's writes: one operation, the planned rows (1-based row
+/// numbers, each row's `input` / `where`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CsvUpload {
+    pub op: ormize::csv::CsvOperation,
+    pub rows: Vec<(usize, ormize::csv::RowArgs)>,
 }
 
 impl Request {

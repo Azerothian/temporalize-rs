@@ -26,7 +26,7 @@ temporal = [
 ]
 
 [dependencies]
-ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "41e534ad5839e599af38ed994f8bb538f80cb7c2" }
+ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "76664d3e31a59b6d753aaf8b32458b2c55ea2254" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tracing = "0.1"

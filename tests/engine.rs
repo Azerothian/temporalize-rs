@@ -484,3 +484,114 @@ async fn seed_with(t: &Temporalize, ctx: Value) {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_whole_mutation_runs_directly_even_when_a_plugin_claims_the_model() {
+    use ormize::plugin::{MutationCall, MutationPlugin};
+    use ormize::write::MutationArgs;
+
+    /// Claims every model; must never be called by temporalize, the executor.
+    struct Claim;
+    impl MutationPlugin for Claim {
+        fn claims(&self, _: &str) -> bool {
+            true
+        }
+        fn mutate(
+            &self,
+            _: MutationCall,
+        ) -> ormize::adapter::BoxFut<'static, Result<Vec<ormize::read::Row>, ormize::OrmError>>
+        {
+            Box::pin(async { Err(ormize::OrmError::msg("handed off again")) })
+        }
+    }
+    let mut registry = models().registry().unwrap();
+    registry.plugins.mutation = Some(Arc::new(Claim));
+    let t = Temporalize::new(
+        Arc::new(registry),
+        ormize::adapter::sea_orm::pool(db().await),
+        Options::default().resolve_permission(permission_for),
+    );
+    let req = Request {
+        mutation: Some(MutationArgs {
+            create: vec![json!({"name": "m", "done": false})],
+            ..Default::default()
+        }),
+        ..Request::new("Task", member(5))
+    };
+    let rows = t.run(Op::Mutate, &req).await.unwrap();
+    assert_eq!(rows[0]["ownerId"], json!(5), "scoped as the caller: {rows}");
+    // each entry is guarded like its operation: a hidden field is refused
+    let hidden = Request {
+        mutation: Some(MutationArgs {
+            create: vec![json!({"name": "n", "done": false, "secret": "x"})],
+            ..Default::default()
+        }),
+        ..Request::new("Task", member(5))
+    };
+    assert_eq!(
+        kind(t.run(Op::Mutate, &hidden).await),
+        Some(ErrorType::Forbidden)
+    );
+    // an empty bulk update needs `all`
+    let bulk = Request {
+        mutation: Some(MutationArgs {
+            update: vec![json!({"where": {}, "input": {"done": true}})],
+            ..Default::default()
+        }),
+        ..Request::new("Task", member(5))
+    };
+    assert_eq!(
+        kind(t.run(Op::Mutate, &bulk).await),
+        Some(ErrorType::UnscopedMutation)
+    );
+}
+
+#[tokio::test]
+async fn a_csv_upload_runs_directly_and_each_row_is_guarded() {
+    use ormize::csv::{CsvOperation, RowArgs};
+    use temporalize::CsvUpload;
+
+    let t = engine(Options::default().resolve_permission(permission_for)).await;
+    let rows = |text: &[(&str, Value)]| {
+        text.iter()
+            .enumerate()
+            .map(|(i, (name, extra))| {
+                let mut input = json!({"name": name, "done": false});
+                if let Value::Object(e) = extra {
+                    input.as_object_mut().unwrap().extend(e.clone());
+                }
+                (
+                    i + 1,
+                    RowArgs {
+                        input: Some(input),
+                        where_: None,
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let req = |rows| Request {
+        csv: Some(CsvUpload {
+            op: CsvOperation::Create,
+            rows,
+        }),
+        ..Request::new("Task", member(4))
+    };
+    let out = t
+        .run(Op::Csv, &req(rows(&[("a", json!({})), ("b", json!({}))])))
+        .await
+        .unwrap();
+    assert_eq!(out.as_array().unwrap().len(), 2);
+    assert_eq!(out[0]["ownerId"], json!(4), "scoped as the caller: {out}");
+    // a hidden column in any row refuses the upload
+    let hidden = req(rows(&[("c", json!({})), ("d", json!({"secret": "x"}))]));
+    assert_eq!(
+        kind(t.run(Op::Csv, &hidden).await),
+        Some(ErrorType::Forbidden)
+    );
+    let count = t
+        .run(Op::Count, &Request::new("Task", admin()))
+        .await
+        .unwrap();
+    assert_eq!(count, json!(2), "nothing of the refused upload was written");
+}
