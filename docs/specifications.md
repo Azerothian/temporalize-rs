@@ -9,9 +9,9 @@ under `tests/` decide.
 - **Reference implementation:** gqlize's `packages/temporalize`
   (`@azerothian/temporalize`, github.com/Azerothian/gqlize), and
   `packages/utilize/src/guards.ts` for the guards.
-- **Scope:** the crate `temporalize` `0.1.0` on branch `mutation-plugin`
-  (after `a3c53fa`, with the known gaps fixed), over ormize-rs pinned at rev
-  `4e76d85`. That covers the
+- **Scope:** the crate `temporalize` `0.1.0` on branch `postgis`, over
+  ormize-rs pinned at rev `bf4c023` (ormize's `postgis` branch, the rev
+  gqlize-rs pins). That covers the
   in-process engine (`Temporalize`), the queue map, the guards, request hooks,
   the `mutate` / `csv` operations that execute writes an ormize
   `MutationPlugin` handed off, and (feature `temporal`) the activities,
