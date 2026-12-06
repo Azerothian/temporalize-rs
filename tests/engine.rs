@@ -1207,3 +1207,263 @@ async fn each_model_queue_registers_only_its_own_per_model_activities() {
     assert!(!task_names.contains(&"note.create".to_string()));
     assert!(!note_names.contains(&"task.create".to_string()));
 }
+
+mod functions {
+    use std::sync::Mutex;
+
+    use super::count_all;
+    use super::*;
+    use temporalize::{handler, Completion, Failure, Function};
+
+    /// `task.*` belongs to the model, so functions use services of their own.
+    fn functions(t: Temporalize) -> Temporalize {
+        t.function(Function::read(
+            "board.count_mine",
+            handler(|cx, _input| {
+                Box::pin(async move {
+                    // the caller's gates and scope apply inside a function
+                    cx.run(Op::Count, Request::new("Task", Value::Null)).await
+                })
+            }),
+        ))
+        .unwrap()
+        .function(Function::write(
+            "board.add_two",
+            handler(|cx, input| {
+                Box::pin(async move {
+                    for name in ["first", "second"] {
+                        cx.run(
+                            Op::Create,
+                            Request::new("Task", Value::Null)
+                                .input(json!({ "name": name, "done": false, "ownerId": 7 })),
+                        )
+                        .await?;
+                        if input["fail"] == json!(name) {
+                            return Err(Failure::caller(ErrorType::Validation, "stop"));
+                        }
+                    }
+                    Ok(json!("ok"))
+                })
+            }),
+        ))
+        .unwrap()
+        .function(Function::read(
+            "board.sneaky",
+            handler(|cx, _input| {
+                Box::pin(async move {
+                    cx.run(
+                        Op::Create,
+                        Request::new("Task", Value::Null)
+                            .input(json!({"name": "x", "done": false})),
+                    )
+                    .await
+                })
+            }),
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn names_are_checked_and_queued() {
+        let t = engine(Options::default()).await;
+        let noop = || handler(|_cx, _input| Box::pin(async { Ok(Value::Null) }));
+        for bad in ["nodot", "Board.x", "board.", "board.Do", "bo ard.x"] {
+            let refused = engine(Options::default())
+                .await
+                .function(Function::read(bad, noop()))
+                .err()
+                .expect("refused");
+            assert_eq!(refused.kind, Some(ErrorType::Validation), "{bad}");
+        }
+        // a model's service is the model's
+        let clash = t
+            .function(Function::read("task.archive", noop()))
+            .err()
+            .unwrap();
+        assert!(clash.message.contains("model 'Task'"), "{}", clash.message);
+
+        let t = functions(engine(Options::default()).await)
+            .function(Function::read("report.daily", noop()).on_queue("reports"))
+            .unwrap();
+        assert!(t.function(Function::read("report.daily", noop())).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_queue_map_lists_functions() {
+        let noop = || handler(|_cx, _input| Box::pin(async { Ok(Value::Null) }));
+        let t = engine(Options::default())
+            .await
+            .function(Function::read("board.list", noop()))
+            .unwrap()
+            .function(Function::read("report.daily", noop()).on_queue("reports"))
+            .unwrap();
+        let map = t.queue_map();
+        assert_eq!(map.queue_for_function("board.list"), Some("app.functions"));
+        assert_eq!(map.functions_on("reports"), ["report.daily"]);
+        assert!(map.queues().contains(&"app.functions".to_string()));
+        assert!(map
+            .activity_names_for_queue("reports")
+            .contains(&"report.daily".to_string()));
+        assert!(map.all_activity_names().contains(&"board.list".to_string()));
+        // plain JSON both ways, and a map from before functions still reads
+        let back: temporalize::QueueMap =
+            serde_json::from_value(serde_json::to_value(map).unwrap()).unwrap();
+        assert_eq!(&back, map);
+        let old: temporalize::QueueMap =
+            serde_json::from_value(json!({"byModel": {}, "byQueue": {}})).unwrap();
+        assert!(old.by_function.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_function_runs_as_the_caller_in_one_transaction() {
+        let t = functions(engine(Options::default().resolve_permission(permission_for)).await);
+        seed(&t).await;
+
+        // member 7 owns two of the three: the scope applies inside
+        let mine = t
+            .run(
+                Op::Function,
+                &Request::function("board.count_mine", member(7)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mine, json!(2));
+
+        // both creates commit together ...
+        t.run(Op::Function, &Request::function("board.add_two", admin()))
+            .await
+            .unwrap();
+        assert_eq!(count_all(&t).await, json!(5));
+        // ... or neither does: the second fails, the first is taken back
+        let failed = t
+            .run(
+                Op::Function,
+                &Request::function("board.add_two", admin()).input(json!({"fail": "second"})),
+            )
+            .await;
+        assert_eq!(kind(failed), Some(ErrorType::Validation));
+        assert_eq!(count_all(&t).await, json!(5));
+
+        // a read function may not write
+        let sneaky = t
+            .run(Op::Function, &Request::function("board.sneaky", admin()))
+            .await;
+        assert_eq!(kind(sneaky), Some(ErrorType::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn unknown_refused_and_read_only_functions() {
+        let options = Options::default()
+            .read_only(true)
+            .authorize_function(|ctx, name| {
+                ctx.get("role").and_then(Value::as_str) == Some("admin")
+                    || name != "board.count_mine"
+            });
+        let t = functions(engine(options).await);
+        let unknown = t
+            .run(Op::Function, &Request::function("board.nothing", admin()))
+            .await;
+        assert_eq!(kind(unknown), Some(ErrorType::UnknownMethod));
+        // refused looks like unknown
+        let refused = t
+            .run(
+                Op::Function,
+                &Request::function("board.count_mine", member(7)),
+            )
+            .await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind, Some(ErrorType::UnknownMethod));
+        assert!(refused
+            .message
+            .contains("unknown or not permitted function"));
+        // a context is still required
+        let anonymous = t
+            .run(
+                Op::Function,
+                &Request::function("board.count_mine", Value::Null),
+            )
+            .await;
+        assert_eq!(kind(anonymous), Some(ErrorType::ContextMissing));
+        // read-only refuses a write function, not a read one
+        let write = t
+            .run(Op::Function, &Request::function("board.add_two", admin()))
+            .await;
+        assert_eq!(kind(write), Some(ErrorType::Forbidden));
+        // a worker only runs the functions its queue hosts
+        let elsewhere = t
+            .run_on(
+                "app.sqlite.Task",
+                Op::Function,
+                &Request::function("board.count_mine", admin()),
+            )
+            .await;
+        assert_eq!(kind(elsewhere), Some(ErrorType::UnknownMethod));
+        assert_eq!(
+            t.run_on(
+                "app.functions",
+                Op::Function,
+                &Request::function("board.count_mine", admin())
+            )
+            .await
+            .unwrap(),
+            json!(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn after_hooks_see_every_call_and_its_outcome() {
+        let seen: Arc<Mutex<Vec<Completion>>> = Default::default();
+        let log = seen.clone();
+        let options = Options::default()
+            .resolve_permission(permission_for)
+            .validate(|v| async move {
+                let mut req = v.request;
+                if req.context.get("token").and_then(Value::as_str) == Some("root") {
+                    req.context = admin();
+                    Ok(req)
+                } else {
+                    Err(Failure::caller(ErrorType::Forbidden, "bad token"))
+                }
+            })
+            .after(move |c| {
+                let log = log.clone();
+                async move { log.lock().unwrap().push((*c).clone()) }
+            });
+        let t = functions(engine(options).await);
+        let root = json!({"token": "root"});
+        t.run(
+            Op::Create,
+            &Request::new("Task", root.clone()).input(json!({"name": "a", "done": false})),
+        )
+        .await
+        .unwrap();
+        t.run(Op::Function, &Request::function("board.count_mine", root))
+            .await
+            .unwrap();
+        let _ = t
+            .run(Op::Count, &Request::new("Task", json!({"token": "nope"})))
+            .await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        // the request as the hooks left it: the verified context
+        assert_eq!((seen[0].op, seen[0].mutating), (Op::Create, true));
+        assert_eq!(seen[0].request.context, admin());
+        assert!(seen[0].outcome.is_ok());
+        assert_eq!((seen[1].op, seen[1].mutating), (Op::Function, false));
+        assert_eq!(seen[1].request.method.as_deref(), Some("board.count_mine"));
+        assert_eq!(seen[1].outcome, Ok(json!(1)));
+        // a refused call is seen too, with what it came with
+        assert_eq!(seen[2].request.context, json!({"token": "nope"}));
+        assert_eq!(
+            seen[2].outcome.as_ref().unwrap_err().kind,
+            Some(ErrorType::Forbidden)
+        );
+    }
+}
+
+async fn count_all(t: &Temporalize) -> Value {
+    t.run(Op::Count, &Request::new("Task", admin()))
+        .await
+        .unwrap()
+}

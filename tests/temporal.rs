@@ -29,7 +29,10 @@ use temporalio_workflow::workflow_interceptors::{
     WorkflowInterceptor, WorkflowInterceptorConstructor, WorkflowInterceptorContext, WorkflowNext,
 };
 use temporalize::temporal::{register, ClientError, CountWorkflow, ModelProxy, TemporalizeClient};
-use temporalize::{ActivityConfig, ErrorType, Failure, Op, Options, Origin, Request, Temporalize};
+use temporalize::{
+    handler, ActivityConfig, ErrorType, Failure, Function, Op, Options, Origin, Request,
+    Temporalize,
+};
 
 fn json_payload(value: &Value) -> Payload {
     let mut metadata = std::collections::HashMap::new();
@@ -218,7 +221,7 @@ async fn operations_run_as_workflows_on_the_models_queue() {
     let prefix = format!("tz-{}", unique());
     let origins: Arc<std::sync::Mutex<Vec<Origin>>> = Default::default();
     let log = origins.clone();
-    let engine = Arc::new(Temporalize::new(
+    let engine = Temporalize::new(
         registry,
         ormize::adapter::sea_orm::pool(db),
         Options::default()
@@ -241,8 +244,34 @@ async fn operations_run_as_workflows_on_the_models_queue() {
                     Ok(v.request)
                 }
             }),
-    ));
+    );
     let queue = engine.queue_map().queue_for("Note").unwrap().to_string();
+    // a function on the note worker's queue: two notes in one call
+    let engine = Arc::new(
+        engine
+            .function(
+                Function::write(
+                    "notes.add_pair",
+                    handler(|cx, input| {
+                        Box::pin(async move {
+                            for suffix in ["1", "2"] {
+                                let text =
+                                    format!("{}{suffix}", input["text"].as_str().unwrap_or(""));
+                                cx.run(
+                                    Op::Create,
+                                    Request::new("Note", Value::Null)
+                                        .input(json!({ "text": text })),
+                                )
+                                .await?;
+                            }
+                            cx.run(Op::Count, Request::new("Note", Value::Null)).await
+                        })
+                    }),
+                )
+                .on_queue(queue.clone()),
+            )
+            .unwrap(),
+    );
     let item_queue = engine
         .queue_map()
         .queue_for("OrderItem")
@@ -463,6 +492,25 @@ async fn operations_run_as_workflows_on_the_models_queue() {
     .await
     .unwrap();
     assert_eq!(m[0]["text"], "m");
+
+    // a function runs as its own activity (functionWorkflow) on its queue
+    let before = run(Op::Count, Request::new("Note", ctx.clone()))
+        .await
+        .unwrap();
+    let after = run(
+        Op::Function,
+        Request::function("notes.add_pair", ctx.clone()).input(json!({"text": "fn"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after, json!(before.as_u64().unwrap() + 2));
+    let unknown = run(
+        Op::Function,
+        Request::function("notes.nothing", ctx.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unknown.kind, Some(ErrorType::UnknownMethod), "{unknown:?}");
 
     // calling `order-item.create` by name with no `model` or `context` in the
     // payload infers `OrderItem` from the activity name and derives `context`

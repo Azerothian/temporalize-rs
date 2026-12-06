@@ -22,11 +22,18 @@
 //!   `order-item.findAll`), separate per-model task queues, the generic
 //!   workflows (`createWorkflow`, ...), per-queue registration and a client.
 //!
+//! - Named [`Function`]s (`<service>.<verb>`): a function's handler runs in
+//!   the call's transaction and runs model operations there as the caller
+//!   ([`FunctionCx::run`]); each is an activity of its own name.
+//! - After-call hooks ([`Options::after`]) see every call and how it ended
+//!   (an audit trail).
+//!
 //! Every call carries a `context` (the caller); [`Options::resolve_permission`]
 //! derives the permission gate from it. Caller errors are [`Failure`]s with
 //! an [`ErrorType`] and must not be retried; database errors may be.
 
 pub mod engine;
+pub mod function;
 pub mod guards;
 pub mod names;
 pub mod params;
@@ -35,11 +42,12 @@ pub mod queue;
 pub mod temporal;
 
 pub use engine::Temporalize;
+pub use function::{handler, Function, FunctionCx, FunctionFuture, FunctionHandler};
 pub use names::{
     model_service_name, ActivityConfig, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request,
     RetryConfig, SortEntry, WireDuration,
 };
 pub use queue::{
-    build_queue_map, list_models, resolve_queue_name, Options, Origin, QueueMap, ValidateFn,
-    Validation,
+    build_queue_map, list_models, resolve_queue_name, AfterFn, AuthorizeFunction, Completion,
+    Options, Origin, QueueMap, ValidateFn, Validation,
 };

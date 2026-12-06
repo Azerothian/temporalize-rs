@@ -281,6 +281,10 @@ result. Row results are projected (§7.3) except where §3 says otherwise.
 The `UnknownModel` message is always `temporalize: unknown or not permitted
 model '<request model>'`, whichever of steps 2, 4 and 5 refused it.
 
+`Op::Function` takes the function pipeline (§9.5) after step 1 instead of
+steps 2–9. Every call, refused or not, ends with the after-call hooks
+(§10.1).
+
 ---
 
 ## 6. Guards
@@ -644,6 +648,61 @@ CSV upload's `apply`.
 
 ---
 
+### 9.5 Functions
+
+```rust
+impl Temporalize { pub fn function(self, f: Function) -> Result<Self, Failure>;
+                   pub fn functions(&self) -> impl Iterator<Item = &Function>; }
+impl Function { pub fn read(name, handler) -> Self; pub fn write(name, handler) -> Self;
+                pub fn on_queue(self, queue) -> Self; }
+pub trait FunctionHandler: Send + Sync + 'static {
+    fn call<'a>(&'a self, cx: &'a FunctionCx<'a>, input: Value) -> FunctionFuture<'a>;
+}   // any `Fn(&FunctionCx, Value) -> FunctionFuture` closure; `handler(f)` pins one
+impl FunctionCx<'_> {
+    pub fn name(&self) -> &str; pub fn context(&self) -> &Value; pub fn request(&self) -> &Request;
+    pub fn origin(&self) -> &Origin; pub fn permission(&self) -> Option<&Arc<dyn Permission>>;
+    pub fn scope(&self) -> &ScopeCx; pub fn registry(&self) -> &Arc<Registry>;
+    pub async fn run(&self, op: Op, req: Request) -> Result<Value, Failure>;
+}
+```
+
+A function is a named call that is not one model operation (a business
+rule, a call across several models). Its name is `<service>.<verb>`: a
+lowercase kebab-case service (`[a-z][a-z0-9-]*`), a dot, and a verb
+starting with a lowercase letter (`[a-z][A-Za-z0-9_]*`). Registration
+refuses (`Validation`) a bad name, a name registered twice, and a service
+that is a model's (`model_service_name`), whose `<model-service>.<op>`
+names the per-model activities own. A read function writes nothing; a write
+function is refused by `read_only` (§6.3) and always runs in a transaction.
+
+A call is `Op::Function` with the name in `Request::method`
+(`Request::function(name, context)`) and the argument in `Request::input`
+(`null` when absent). After the request hooks (§10, with `op =
+Op::Function`):
+
+1. **Function lookup.** An unregistered name: `UnknownMethod`
+   (`temporalize: unknown or not permitted function '<name>'`).
+2. **Hosted-function check** (with `origin.queue`): the function's queue
+   must equal it, else the same `UnknownMethod`.
+3. **Context guard** (§6.1).
+4. **Authorization.** `Options::authorize_function(&context, name)` when
+   set; `false` is the same `UnknownMethod` (a refusal does not confirm the
+   function exists). Unset: any caller with a context.
+5. **Read-only guard** for a write function.
+6. **Scope and transaction** as §5 steps 5–7, the transaction opened with
+   RLS active for every call, else for a write function.
+7. **The handler** with a `FunctionCx`. `FunctionCx::run(op, req)` runs a
+   model operation as the caller inside the call: `req.context` is replaced
+   by the caller's; the model is resolved and gated as §5 steps 4–5; it
+   runs on the call's scope and transaction, with the operation's own
+   guards; a read function's `run` of a mutating op fails `Forbidden`;
+   `run(Op::Function, …)` fails `Validation` (a function calls another
+   through its workflow).
+8. **Commit or roll back** as §5 step 9: the function's writes commit
+   together or not at all.
+
+---
+
 ## 10. Request hooks and origins
 
 ```rust
@@ -677,6 +736,27 @@ impl Options {
   `ActivityContext::info()`.
 - Workflow input is data anyone who can start a workflow can write. A
   deployment that trusts contexts must verify them here.
+
+### 10.1 After-call hooks
+
+```rust
+pub struct Completion { pub op: Op, pub request: Request, pub origin: Origin,
+                        pub mutating: bool, pub outcome: Result<Value, Failure> }
+pub type AfterFn = Arc<dyn Fn(Arc<Completion>) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    + Send + Sync>;
+impl Options { pub fn after<F, Fut>(self, f: F) -> Self; }   // appends
+```
+
+Each `Options::after` hook runs, in order, once per `run_from` call (so
+per activity and per in-process `run`), after the call's transaction has
+committed or rolled back. `request` is the request as the hooks left it
+(the verified context), or as it came when a request hook refused it;
+`mutating` is the op's (`Op::mutating`), or the function's for
+`Op::Function`; `outcome` is what the call returns. A hook cannot change or
+undo the call and returns nothing: it records (an audit trail, metrics) and
+handles its own failures. Without hooks nothing is cloned. A model
+operation run inside a function (`FunctionCx::run`) is part of the
+function's call and is not reported on its own.
 
 ---
 
@@ -776,9 +856,23 @@ Example: prefix `myapp` on Postgres gives `myapp.postgres.Task`.
 pub struct QueueMap {
     pub by_model: BTreeMap<String, String>,       // "byModel": model → queue
     pub by_queue: BTreeMap<String, Vec<String>>,  // "byQueue": queue → models, registry order
+    pub by_function: BTreeMap<String, String>,    // "byFunction": function → queue (omitted when empty)
+    pub functions_by_queue: BTreeMap<String, Vec<String>>, // "functionsByQueue": sorted
 }
-impl QueueMap { pub fn queue_for(&self, model: &str) -> Option<&str>; }  // exact name
+impl QueueMap {
+    pub fn queue_for(&self, model: &str) -> Option<&str>;  // exact name
+    pub fn queue_for_function(&self, function: &str) -> Option<&str>;
+    pub fn functions_on(&self, queue: &str) -> &[String];
+    pub fn queues(&self) -> Vec<String>;                    // models' and functions', sorted
+    pub fn activity_names_for_queue(&self, queue: &str) -> Vec<String>;  // per-model, then functions
+    pub fn all_activity_names(&self) -> Vec<String>;
+}
 ```
+
+A function's queue is `Function::on_queue`, else
+`Options::default_function_queue()`: `Options::function_queue`, else the
+prefix and `functions` joined by the separator (`app.functions`). A map
+without the function fields (from an older version) reads as having none.
 
 `build_queue_map` builds both directions; several models may share a queue
 through `queues` overrides. `Temporalize::new` builds the map once from the
@@ -808,6 +902,11 @@ named `Op::activity(model)` (`<model-service>.<op>`, e.g. `task.create`,
 - Each activity calls `engine.run_from(origin, op, req)` with the origin of
   §10, so request hooks run and a model the worker's queue does not host is
   refused as `UnknownModel`. Failures map as §11.3.
+- Every function on `queue` (§9.5) is also an activity, named after the
+  function, taking a `Request` and returning a `Value`. It fills
+  `Request::method` with its function's name when absent, refuses a request
+  naming another (`UnknownMethod`), and runs `Op::Function`.
+  `ModelActivity::function(name)` is its definition for workflow code.
 
 ### 13.2 Generic workflows
 
@@ -818,6 +917,8 @@ One workflow per operation, named `Op::workflow()`: `createWorkflow`,
 `csvWorkflow` (types `CreateWorkflow`, …, `CsvWorkflow`). Each takes a
 `Request` as input, executes its one activity with the request unchanged
 on the workflow's own task queue, and returns the activity's `Value`.
+`functionWorkflow` (`FunctionWorkflow`) runs the activity of the function
+named in `Request::method` (missing: a non-retryable `UnknownMethod`).
 
 The activity options are `temporal::activity_options(req.activity_options)`
 (TS `activityOptions`, default `DEFAULT_ACTIVITY_OPTIONS`): without
@@ -836,8 +937,9 @@ pub fn register(opts: &mut WorkerOptions, engine: Arc<Temporalize>, queue: &str,
                 activities_only: bool) -> Result<(), WorkflowRegistrationError>;
 ```
 
-Registers `TemporalizeActivities::new(engine, queue)` and, unless
-`activities_only`, all twelve generic workflows. The caller builds the
+Registers `TemporalizeActivities::new(engine, queue)` (the queue's
+per-model activities and functions) and, unless `activities_only`, all
+thirteen generic workflows. The caller builds the
 `WorkerOptions` for `queue`, may register its own workflows on it, and runs
 the worker. Workers are `!Send`: run each on a `spawn_blocking` thread
 driven by `Handle::block_on` (as `tests/temporal.rs` does). One worker per
@@ -887,7 +989,9 @@ impl TemporalizeClient {
 }
 ```
 
-`run` looks up `req.model` with `QueueMap::queue_for` (exact name), checks
+`run` looks up `req.model` with `QueueMap::queue_for` (exact name; for
+`Op::Function`, `req.method` with `queue_for_function`, the id naming the
+function in place of the model), checks
 `req.activity_options` (§4.4a), starts the operation's generic workflow on
 that queue with id `workflow_id` or `<prefix><model>-<op>-<uuid v4>`, waits
 for its result, and maps errors as §11.4. A stable `workflow_id` lets a
@@ -921,6 +1025,8 @@ impl Temporalize {
     pub async fn run(&self, op: Op, req: &Request) -> Result<Value, Failure>;
     pub async fn run_on(&self, queue: &str, op: Op, req: &Request) -> Result<Value, Failure>;
     pub async fn run_from(&self, origin: Origin, op: Op, req: Request) -> Result<Value, Failure>;
+    pub fn function(self, f: Function) -> Result<Self, Failure>;   // §9.5
+    pub fn functions(&self) -> impl Iterator<Item = &Function>;
 }
 ```
 
@@ -944,6 +1050,9 @@ impl Temporalize {
 | `on_scope_miss: ScopeMiss` | `Silent` | — | what a write the scope denies outright does |
 | `rls: Option<RlsConfig>` | `None` | `rls(config)` | Postgres RLS (§7.4): on a Postgres pool, every call runs as the caller |
 | `validate: Vec<ValidateFn>` | empty | `validate(f)` (appends) | request hooks (§10) |
+| `after: Vec<AfterFn>` | empty | `after(f)` (appends) | after-call hooks (§10.1) |
+| `function_queue: Option<String>` | `None` | `function_queue(q)` | functions' default queue (§12.3) |
+| `authorize_function: Option<AuthorizeFunction>` | `None` | `authorize_function(f)` | `Fn(&Context, &str) -> bool`: who may call which function (§9.5) |
 
 `resolve_permission` is called once per call. Returning the same `Arc` per
 role is recommended for stable identity; nothing is rebuilt per call either
@@ -999,6 +1108,12 @@ Failure>` (§13.2), `ClientError::from_failure` (§11.4), and the items of
 13. **A `mutate` entry passes its single operation's guards**, and every
     transform (`instanceMethod`, `apply` in `mutate` or `csv`) passes the
     transform gate and has its params checked against its declared args.
+14. **A function is one call**: it runs after the request hooks and the
+    context guard, a refused function fails exactly like an unknown one,
+    and the model operations it runs are the caller's (gates, scope) in its
+    one transaction; a read function writes nothing.
+15. **After-call hooks see every call** once, refused ones included, after
+    its transaction has ended, and cannot change its outcome.
 
 ---
 
@@ -1077,6 +1192,11 @@ uploads, mutations, and the `notes` relationship.
 | `transform_params_are_checked_against_their_args` | a wrongly typed arg, a missing required arg, args to a transform that takes none (all `Validation`), a valid call, and the transform gate |
 | `methods_run_in_the_calls_transaction` | a class method's write is rolled back with its failed call (and shares the single connection without deadlock) |
 | `csv_uploads_check_their_gate_keys_and_transforms` | the CSV wire form (and its round trip); `mutationCsv` refused; a keyless update row (`UnscopedMutation`); the upload's `apply` reaching the writer, and gated; a row matching nothing failing as `CSV_ROW_NO_MATCH` (`Validation`) |
+| `functions::names_are_checked_and_queued` | bad function names, a model's service, a name registered twice (all refused) |
+| `functions::the_queue_map_lists_functions` | the default `app.functions` queue and `on_queue`; `functions_on`, `queues`, the activity names; the map's JSON round trip, and an old map without function fields |
+| `functions::a_function_runs_as_the_caller_in_one_transaction` | the caller's scope inside a function; two creates committing together, or neither when the second step fails; a read function's write refused (`Forbidden`) |
+| `functions::unknown_refused_and_read_only_functions` | an unknown function and a refused one failing alike (`UnknownMethod`); `ContextMissing`; `read_only` refusing a write function only; the hosted-function check by queue |
+| `functions::after_hooks_see_every_call_and_its_outcome` | after-call hooks on a create, a function and a refused call: the verified request (or the one refused), `op`, `mutating`, `outcome` |
 | `switches_expose_and_regex` | `expose_class_methods` / `expose_instance_methods` off (`UnknownMethod`); `regex_operators` on passes the guard |
 | `generic_workflows_take_activity_options` (feature `temporal`) | the default 60 s start-to-close; `activityOptions` from the wire (text and millisecond durations, retries); a bad duration (`Validation`) |
 
@@ -1106,7 +1226,9 @@ your own and delete it afterwards. Its one test,
 and refused by the workflow itself when started directly; an app workflow
 passing its context through `ModelProxy` to each activity, with hook
 origins carrying the workflow id, workflow type and queue; a `mutate`
-through the client; and a hook refusing a forged context failing the
+through the client; a function (`notes.add_pair`, two creates and a
+count) run through `functionWorkflow` on its queue, and an unknown one
+failing `UnknownMethod`; and a hook refusing a forged context failing the
 workflow with `TemporalizeForbidden`.
 
 Not covered by a test: custom where operators, `on_scope_miss`, CSV create

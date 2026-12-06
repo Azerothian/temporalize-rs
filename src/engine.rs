@@ -2,6 +2,7 @@
 //! caller's scope, then ormize's reader / writer. The Temporal activities in
 //! [`crate::temporal`] are thin wrappers over [`Temporalize::run_on`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ormize::adapter::{
@@ -17,10 +18,13 @@ use ormize::{OrmError, Registry};
 use sea_query::Value as SqlValue;
 use serde_json::{json, Map, Value};
 
+use crate::function::{valid_function_name, Function, FunctionCx};
 use crate::guards;
-use crate::names::{CsvUpload, ErrorType, Failure, FindAllResult, Op, Request};
+use crate::names::{model_service_name, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request};
 use crate::params::coerce_transform_params;
-use crate::queue::{build_queue_map, list_models, Options, Origin, QueueMap, Validation};
+use crate::queue::{
+    build_queue_map, list_models, Completion, Options, Origin, QueueMap, Validation,
+};
 
 /// gqlize's temporalize over an ormize registry and a connection.
 pub struct Temporalize {
@@ -29,6 +33,7 @@ pub struct Temporalize {
     options: Options,
     names: Vec<String>,
     queue_map: QueueMap,
+    functions: BTreeMap<String, Function>,
 }
 
 /// One call's state: the model, the caller's gates and scope.
@@ -70,7 +75,44 @@ impl Temporalize {
             options,
             names,
             queue_map,
+            functions: BTreeMap::new(),
         }
+    }
+
+    /// Register a named function (see [`crate::function`]). Refused: a name
+    /// that is not `<service>.<verb>`, one already registered, or one whose
+    /// service is a model's (its per-model activities own those names).
+    pub fn function(mut self, function: Function) -> Result<Self, Failure> {
+        let bad = |m: String| Failure::caller(ErrorType::Validation, m);
+        let name = function.name.clone();
+        if !valid_function_name(&name) {
+            return Err(bad(format!(
+                "temporalize: function name '{name}' is not <service>.<verb>"
+            )));
+        }
+        if self.functions.contains_key(&name) {
+            return Err(bad(format!(
+                "temporalize: function '{name}' is registered twice"
+            )));
+        }
+        let service = name.split_once('.').map(|(s, _)| s).unwrap_or_default();
+        if let Some(model) = self.names.iter().find(|m| model_service_name(m) == service) {
+            return Err(bad(format!(
+                "temporalize: function '{name}' takes the service of model '{model}'"
+            )));
+        }
+        let queue = function
+            .queue
+            .clone()
+            .unwrap_or_else(|| self.options.default_function_queue());
+        self.queue_map.add_function(&name, &queue);
+        self.functions.insert(name, function);
+        Ok(self)
+    }
+
+    /// The registered functions, by name.
+    pub fn functions(&self) -> impl Iterator<Item = &Function> {
+        self.functions.values()
     }
 
     pub fn registry(&self) -> &Arc<Registry> {
@@ -114,17 +156,68 @@ impl Temporalize {
     }
 
     /// Run `op` for a call from `origin`: the request hooks, then (with a
-    /// queue) the hosted-model check, then the operation.
+    /// queue) the hosted-model (or hosted-function) check, then the
+    /// operation, then the after-call hooks. [`Op::Function`] runs the
+    /// function named in [`Request::method`].
     pub async fn run_from(&self, origin: Origin, op: Op, req: Request) -> Result<Value, Failure> {
+        let (req, out) = self.run_hooked(&origin, op, req).await;
+        if !self.options.after.is_empty() {
+            let completion = Arc::new(Completion {
+                op,
+                mutating: self.call_mutating(op, &req),
+                request: req,
+                origin,
+                outcome: out.clone(),
+            });
+            for hook in &self.options.after {
+                hook(completion.clone()).await;
+            }
+        }
+        out
+    }
+
+    /// Whether a call writes: its operation, or the function it names.
+    fn call_mutating(&self, op: Op, req: &Request) -> bool {
+        match op {
+            Op::Function => req
+                .method
+                .as_deref()
+                .and_then(|n| self.functions.get(n))
+                .is_some_and(|f| f.mutating),
+            _ => op.mutating(),
+        }
+    }
+
+    /// The request hooks, then the call; the request as the hooks left it
+    /// (as it came, if one refused it).
+    async fn run_hooked(
+        &self,
+        origin: &Origin,
+        op: Op,
+        req: Request,
+    ) -> (Request, Result<Value, Failure>) {
         let mut req = req;
         for hook in &self.options.validate {
-            req = hook(Validation {
+            match hook(Validation {
                 op,
-                request: req,
+                request: req.clone(),
                 origin: origin.clone(),
             })
-            .await?;
+            .await
+            {
+                Ok(next) => req = next,
+                Err(e) => return (req, Err(e)),
+            }
         }
+        let out = if op == Op::Function {
+            self.run_function(origin, &req).await
+        } else {
+            self.run_model(origin, op, &req).await
+        };
+        (req, out)
+    }
+
+    async fn run_model(&self, origin: &Origin, op: Op, req: &Request) -> Result<Value, Failure> {
         if let Some(queue) = &origin.queue {
             let hosted = self
                 .resolve(&req.model)
@@ -139,7 +232,118 @@ impl Temporalize {
                 ));
             }
         }
-        self.run_unhooked(op, &req).await
+        self.run_unhooked(op, req).await
+    }
+
+    /// A function call, after the request hooks: hosted on the queue, a
+    /// context, authorized (else as unknown), writable if it writes; then
+    /// its handler in the call's transaction.
+    async fn run_function(&self, origin: &Origin, req: &Request) -> Result<Value, Failure> {
+        let name = req.method.as_deref().unwrap_or_default();
+        let unknown = || {
+            Failure::caller(
+                ErrorType::UnknownMethod,
+                format!("temporalize: unknown or not permitted function '{name}'"),
+            )
+        };
+        let function = self.functions.get(name).ok_or_else(unknown)?;
+        if let Some(queue) = &origin.queue {
+            if self.queue_map.queue_for_function(name) != Some(queue.as_str()) {
+                return Err(unknown());
+            }
+        }
+        guards::require_context(&req.context)?;
+        if let Some(authorize) = &self.options.authorize_function {
+            if !authorize(&req.context, name) {
+                return Err(unknown());
+            }
+        }
+        if function.mutating {
+            guards::writable(self.options.read_only)?;
+        }
+        let permission = self
+            .options
+            .resolve_permission
+            .as_ref()
+            .and_then(|f| f(&req.context));
+        let mut sc = self.scope_for(permission.clone(), &req.context);
+        let txn = self.begin_txn(function.mutating, &req.context).await?;
+        if let Some((t, rls)) = &txn {
+            sc.txn = Some(t.clone());
+            if *rls {
+                sc.rls_identity = self.options.rls.as_ref().map(|c| c.identity(&req.context));
+            }
+        }
+        let cx = FunctionCx {
+            engine: self,
+            name,
+            mutating: function.mutating,
+            request: req,
+            origin,
+            permission,
+            sc,
+        };
+        let input = req.input.clone().unwrap_or(Value::Null);
+        let out = function.handler.call(&cx, input).await;
+        drop(cx);
+        if let Some((t, _)) = txn {
+            match &out {
+                Ok(_) => t.commit().await.map_err(orm)?,
+                Err(_) => {
+                    t.rollback().await.ok();
+                }
+            }
+        }
+        out
+    }
+
+    /// A caller's scope for one call (no transaction yet).
+    fn scope_for(&self, permission: Option<Arc<dyn Permission>>, context: &Value) -> ScopeCx {
+        let mut sc = ScopeCx::new(permission, context.clone());
+        sc.on_miss = self.options.on_scope_miss;
+        // temporalize executes writes: a mutation plugin on the registry
+        // (which may have handed this one off) must not take it again
+        sc.direct = true;
+        sc.filters = self
+            .registry
+            .models
+            .values()
+            .any(|m| !m.definition.options.filters.is_empty());
+        sc
+    }
+
+    /// A model operation inside a call that is already open (a function's
+    /// [`FunctionCx::run`]): the model, the caller's gates, then the
+    /// operation on the call's scope and transaction.
+    pub(crate) async fn run_in(
+        &self,
+        op: Op,
+        req: &Request,
+        permission: Option<Arc<dyn Permission>>,
+        sc: ScopeCx,
+    ) -> Result<Value, Failure> {
+        guards::require_context(&req.context)?;
+        let unknown = || {
+            Failure::caller(
+                ErrorType::UnknownModel,
+                format!(
+                    "temporalize: unknown or not permitted model '{}'",
+                    req.model
+                ),
+            )
+        };
+        let name = self.resolve(&req.model).ok_or_else(unknown)?;
+        let m = self.registry.model(name).ok_or_else(unknown)?;
+        if !Gates(permission.as_deref()).model(name) {
+            return Err(unknown());
+        }
+        let call = Call {
+            name,
+            m,
+            permission,
+            sc,
+        };
+        self.dispatch(op, req, &call).await
     }
 
     /// Run `op` in-process (the request hooks run too).
@@ -169,17 +373,10 @@ impl Temporalize {
             // as an unknown model: a denial must not confirm the model exists
             return Err(unknown());
         }
-        let mut sc = ScopeCx::new(permission.clone(), req.context.clone());
-        sc.on_miss = self.options.on_scope_miss;
-        // temporalize executes writes: a mutation plugin on the registry
-        // (which may have handed this one off) must not take it again
-        sc.direct = true;
-        sc.filters = self
-            .registry
-            .models
-            .values()
-            .any(|m| !m.definition.options.filters.is_empty());
-        let txn = self.begin_call(op, &req.context).await?;
+        let mut sc = self.scope_for(permission.clone(), &req.context);
+        let txn = self
+            .begin_txn(op.mutating() || op == Op::InstanceMethod, &req.context)
+            .await?;
         if let Some((t, rls)) = &txn {
             sc.txn = Some(t.clone());
             if *rls {
@@ -216,16 +413,16 @@ impl Temporalize {
     /// RLS, every call runs in one transaction with the caller's role and
     /// settings; without, every write and method (TS `transactional`) runs
     /// in one plain transaction, so a failed call leaves nothing behind.
-    async fn begin_call(
+    async fn begin_txn(
         &self,
-        op: Op,
+        writes: bool,
         context: &Value,
     ) -> Result<Option<(Arc<dyn Transaction>, bool)>, Failure> {
         if let (Some(config), true) = (&self.options.rls, self.rls_active()) {
             let t = config.begin(&*self.pool, context).await.map_err(orm)?;
             return Ok(Some((Arc::from(t), true)));
         }
-        if op.mutating() || op == Op::InstanceMethod {
+        if writes {
             let t = self.pool.begin().await.map_err(orm)?;
             return Ok(Some((Arc::from(t), false)));
         }
@@ -278,6 +475,10 @@ impl Temporalize {
             Op::Destroy => self.destroy(req, call).await,
             Op::ClassMethod => self.class_method(req, call).await,
             Op::InstanceMethod => self.instance_method(req, call).await,
+            Op::Function => Err(Failure::caller(
+                ErrorType::Validation,
+                "temporalize: a function is not a model operation",
+            )),
         }
     }
 

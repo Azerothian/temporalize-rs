@@ -70,6 +70,9 @@ pub enum Op {
     /// A CSV upload's planned rows ([`Request::csv`]), as an ormize
     /// `MutationPlugin` hands them off.
     Csv,
+    /// A named function ([`crate::Function`], the name in
+    /// [`Request::method`]): not a model operation, so not in [`Op::ALL`].
+    Function,
 }
 
 impl Op {
@@ -103,10 +106,11 @@ impl Op {
             Op::InstanceMethod => "instanceMethod",
             Op::Mutate => "mutate",
             Op::Csv => "csv",
+            Op::Function => "function",
         }
     }
 
-    /// Parse an operation from its camelCase name (`"findAll"`).
+    /// Parse a model operation from its camelCase name (`"findAll"`).
     pub fn from_str_name(name: &str) -> Option<Op> {
         Self::ALL.into_iter().find(|op| op.as_str() == name)
     }
@@ -123,6 +127,7 @@ impl Op {
     }
 
     /// Whether it writes (gated, transactional, refused when read-only).
+    /// A [`Op::Function`] says so itself ([`crate::Function::mutating`]).
     pub fn mutating(self) -> bool {
         matches!(
             self,
@@ -241,7 +246,7 @@ pub enum SortEntry {
 pub struct Request {
     /// The model (resolved case-insensitively; unknown names are refused).
     /// May be omitted when calling a per-model activity (the activity name
-    /// supplies the model).
+    /// supplies the model). Ignored by a function.
     #[serde(default)]
     pub model: String,
     /// The caller's context (must be an object by the time guards run; may be
@@ -257,6 +262,7 @@ pub struct Request {
     pub limit: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<Value>,
+    /// A write's input; a function's argument.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
     /// Required to update / delete / select with an empty `where`.
@@ -265,7 +271,8 @@ pub struct Request {
     /// The primary key (`findByPk`, `instanceMethod`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Value>,
-    /// `classMethod` / `instanceMethod`.
+    /// `classMethod` / `instanceMethod`; for [`Op::Function`], the
+    /// function's name (a function's activity supplies it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,6 +571,16 @@ impl Request {
     pub fn new(model: impl Into<String>, context: Value) -> Self {
         Request {
             model: model.into(),
+            context,
+            ..Default::default()
+        }
+    }
+
+    /// A call of the function `name` ([`Op::Function`]); its argument goes
+    /// in [`Request::input`].
+    pub fn function(name: impl Into<String>, context: Value) -> Self {
+        Request {
+            method: Some(name.into()),
             context,
             ..Default::default()
         }

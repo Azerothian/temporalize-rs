@@ -119,6 +119,12 @@ impl ModelActivity {
     pub fn new(model: &str, op: Op) -> Self {
         ModelActivity(op.activity(model))
     }
+
+    /// Activity definition for the function `name` (workflow code calling a
+    /// [`crate::Function`] by its activity).
+    pub fn function(name: impl Into<String>) -> Self {
+        ModelActivity(name.into())
+    }
 }
 
 impl ActivityDefinition for ModelActivity {
@@ -174,14 +180,23 @@ fn decode_headers(headers: &HashMap<String, Payload>) -> BTreeMap<String, Value>
     out
 }
 
-/// The per-model activities hosted on one task queue: registers
-/// `<model-service>.<op>` for every model assigned to `queue` in the engine's
-/// [`QueueMap`], and refuses models the queue does not host.
+/// What an activity name runs.
+#[derive(Debug, Clone)]
+enum Bound {
+    /// `<model-service>.<op>`: the model's operation
+    Model(String, Op),
+    /// a named function
+    Function(String),
+}
+
+/// The activities hosted on one task queue: `<model-service>.<op>` for every
+/// model assigned to `queue` in the engine's [`QueueMap`], and every function
+/// on it; models and functions the queue does not host are refused.
 pub struct TemporalizeActivities {
     engine: Arc<Temporalize>,
     queue: String,
-    /// `activity_name` → `(canonical_model_name, op)`
-    dispatch: BTreeMap<String, (String, Op)>,
+    /// `activity_name` → what it runs
+    dispatch: BTreeMap<String, Bound>,
 }
 
 impl TemporalizeActivities {
@@ -190,8 +205,11 @@ impl TemporalizeActivities {
         let mut dispatch = BTreeMap::new();
         for model in engine.queue_map().models_on(&queue) {
             for op in Op::ALL {
-                dispatch.insert(op.activity(model), (model.clone(), op));
+                dispatch.insert(op.activity(model), Bound::Model(model.clone(), op));
             }
+        }
+        for function in engine.queue_map().functions_on(&queue) {
+            dispatch.insert(function.clone(), Bound::Function(function.clone()));
         }
         TemporalizeActivities {
             engine,
@@ -200,7 +218,8 @@ impl TemporalizeActivities {
         }
     }
 
-    /// The per-model activity names registered on this worker's queue, sorted.
+    /// The activity names registered on this worker's queue (per-model and
+    /// functions), sorted.
     pub fn activity_names(&self) -> Vec<String> {
         self.dispatch.keys().cloned().collect()
     }
@@ -211,7 +230,7 @@ impl TemporalizeActivities {
         mut req: Request,
     ) -> Result<Value, ActivityError> {
         let info = ctx.info();
-        let Some((bound_model, op)) = self.dispatch.get(&info.activity_type) else {
+        let Some(bound) = self.dispatch.get(&info.activity_type) else {
             return Err(to_activity_error(Failure::caller(
                 ErrorType::UnknownModel,
                 format!(
@@ -221,17 +240,37 @@ impl TemporalizeActivities {
             )));
         };
 
-        if req.model.is_empty() {
-            req.model = bound_model.clone();
-        } else if self.engine.resolve(&req.model) != Some(bound_model.as_str()) {
-            return Err(to_activity_error(Failure::caller(
-                ErrorType::UnknownModel,
-                format!(
-                    "temporalize: unknown or not permitted model '{}'",
-                    req.model
-                ),
-            )));
-        }
+        let op = match bound {
+            Bound::Model(bound_model, op) => {
+                if req.model.is_empty() {
+                    req.model = bound_model.clone();
+                } else if self.engine.resolve(&req.model) != Some(bound_model.as_str()) {
+                    return Err(to_activity_error(Failure::caller(
+                        ErrorType::UnknownModel,
+                        format!(
+                            "temporalize: unknown or not permitted model '{}'",
+                            req.model
+                        ),
+                    )));
+                }
+                *op
+            }
+            Bound::Function(name) => {
+                // the activity names the function; a request naming another
+                // is refused, not run as that one
+                match req.method.as_deref() {
+                    None => req.method = Some(name.clone()),
+                    Some(m) if m == name => {}
+                    Some(m) => {
+                        return Err(to_activity_error(Failure::caller(
+                            ErrorType::UnknownMethod,
+                            format!("temporalize: unknown or not permitted function '{m}'"),
+                        )));
+                    }
+                }
+                Op::Function
+            }
+        };
 
         let origin = Origin {
             queue: Some(self.queue.clone()),
@@ -244,7 +283,7 @@ impl TemporalizeActivities {
         };
 
         self.engine
-            .run_from(origin, *op, req)
+            .run_from(origin, op, req)
             .await
             .map_err(to_activity_error)
     }
@@ -309,6 +348,39 @@ generic_workflow!(SelectWorkflow, "selectWorkflow", Op::Select);
 generic_workflow!(ClassMethodWorkflow, "classMethodWorkflow", Op::ClassMethod);
 generic_workflow!(MutateWorkflow, "mutateWorkflow", Op::Mutate);
 generic_workflow!(CsvWorkflow, "csvWorkflow", Op::Csv);
+
+/// `functionWorkflow`: runs the function named in [`Request::method`] once
+/// (its activity, on the workflow's own queue).
+#[workflow]
+pub struct FunctionWorkflow {
+    req: Request,
+}
+
+#[workflow_methods]
+impl FunctionWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, req: Request) -> Self {
+        Self { req }
+    }
+
+    #[run(name = "functionWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
+        let req = ctx.state(|s| s.req.clone());
+        let Some(name) = req.method.clone().filter(|m| !m.is_empty()) else {
+            return Err(application_failure(&Failure::caller(
+                ErrorType::UnknownMethod,
+                "temporalize: request is missing the function's name (method)",
+            ))
+            .into());
+        };
+        let options =
+            activity_options(req.activity_options.as_ref()).map_err(|f| application_failure(&f))?;
+        let out = ctx
+            .execute_activity(ModelActivity(name), req, options)
+            .await?;
+        Ok(out)
+    }
+}
 generic_workflow!(
     InstanceMethodWorkflow,
     "instanceMethodWorkflow",
@@ -471,8 +543,9 @@ impl ModelProxy {
     }
 }
 
-/// Register the per-model activities hosted on `queue` and, unless
-/// `activities_only`, the generic workflows, on a worker polling `queue`.
+/// Register the activities hosted on `queue` (per-model and functions) and,
+/// unless `activities_only`, the generic workflows, on a worker polling
+/// `queue`.
 pub fn register(
     opts: &mut WorkerOptions,
     engine: Arc<Temporalize>,
@@ -493,6 +566,7 @@ pub fn register(
         opts.register_workflow::<InstanceMethodWorkflow>()?;
         opts.register_workflow::<MutateWorkflow>()?;
         opts.register_workflow::<CsvWorkflow>()?;
+        opts.register_workflow::<FunctionWorkflow>()?;
     }
     Ok(())
 }
@@ -591,14 +665,23 @@ impl TemporalizeClient {
         req: Request,
         workflow_id: Option<String>,
     ) -> Result<Value, ClientError> {
-        let queue = self
-            .queue_map
-            .queue_for(&req.model)
-            .ok_or_else(|| ClientError {
-                kind: Some(ErrorType::UnknownModel),
-                message: format!("temporalize: no task queue for model '{}'", req.model),
-            })?
-            .to_string();
+        let queue = if op == Op::Function {
+            let name = req.method.as_deref().unwrap_or_default();
+            self.queue_map
+                .queue_for_function(name)
+                .ok_or_else(|| ClientError {
+                    kind: Some(ErrorType::UnknownMethod),
+                    message: format!("temporalize: no task queue for function '{name}'"),
+                })?
+        } else {
+            self.queue_map
+                .queue_for(&req.model)
+                .ok_or_else(|| ClientError {
+                    kind: Some(ErrorType::UnknownModel),
+                    message: format!("temporalize: no task queue for model '{}'", req.model),
+                })?
+        }
+        .to_string();
         if let Some(o) = &req.activity_options {
             o.check().map_err(|f| ClientError {
                 kind: f.kind,
@@ -609,7 +692,11 @@ impl TemporalizeClient {
             format!(
                 "{}{}-{}-{}",
                 self.id_prefix,
-                req.model,
+                if op == Op::Function {
+                    req.method.as_deref().unwrap_or_default()
+                } else {
+                    req.model.as_str()
+                },
                 op.as_str(),
                 uuid::Uuid::new_v4()
             )
@@ -641,6 +728,7 @@ impl TemporalizeClient {
             Op::InstanceMethod => go!(InstanceMethodWorkflow),
             Op::Mutate => go!(MutateWorkflow),
             Op::Csv => go!(CsvWorkflow),
+            Op::Function => go!(FunctionWorkflow),
         }
     }
 }

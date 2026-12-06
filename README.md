@@ -87,6 +87,30 @@ type), and return the request to run (e.g. with a verified context in place
 of the one the workflow carried) or a `Failure` to refuse it. Workflow input
 is data anyone who can start a workflow can write: verify contexts here.
 
+## Functions and after-call hooks
+
+Beyond the model operations, a `Temporalize` can carry named functions
+(`<service>.<verb>`, e.g. `invoice.issue`): business logic that runs as the
+caller, in one transaction, and calls model operations through
+`FunctionCx::run` under the caller's gates and scope. Each is an activity of
+its own name on its queue (`Function::on_queue`, else `app.functions`), and
+`functionWorkflow` / `TemporalizeClient::run(Op::Function, ...)` call one.
+
+```rust
+let engine = Temporalize::new(registry, pool, options).function(Function::write(
+    "board.add_two",
+    handler(|cx, input| Box::pin(async move {
+        cx.run(Op::Create, Request::new("Task", Value::Null).input(input.clone())).await?;
+        cx.run(Op::Create, Request::new("Task", Value::Null).input(input)).await
+    })),
+))?;
+```
+
+`Options::authorize_function` decides who may call which (a refusal looks
+like an unknown function); `Options::after` hooks see every call and how it
+ended, after its transaction (an audit trail). See
+[docs/specifications.md](docs/specifications.md) §9.5 and §10.1.
+
 ## Differences from TS temporalize
 
 - **Activity names.** Like TS temporalize, each model gets its own per-model

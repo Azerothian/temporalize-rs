@@ -25,6 +25,31 @@ pub type QueueNameFn = Arc<dyn Fn(&QueueNameInput) -> String + Send + Sync>;
 /// but a stable identity keeps logs and caches meaningful.
 pub type ResolvePermission = Arc<dyn Fn(&Context) -> Option<Arc<dyn Permission>> + Send + Sync>;
 
+/// Whether a caller (its context) may call a function, by name. A refusal
+/// looks like an unknown function.
+pub type AuthorizeFunction = Arc<dyn Fn(&Context, &str) -> bool + Send + Sync>;
+
+/// What an after-call hook is handed: the call, as the request hooks left
+/// it (or as it came, when a hook refused it), and how it ended.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    pub op: crate::Op,
+    pub request: crate::Request,
+    pub origin: Origin,
+    /// Whether the call writes (a mutating operation or a write function).
+    pub mutating: bool,
+    pub outcome: Result<serde_json::Value, crate::Failure>,
+}
+
+/// An after-call hook ([`Options::after`]): runs once the call's
+/// transaction has committed or rolled back, so it cannot change or undo the
+/// call (log, audit, count; record its own failures itself).
+pub type AfterFn = Arc<
+    dyn Fn(Arc<Completion>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Where a call came from: the worker's queue and, for an activity, the
 /// workflow that scheduled it and any JSON-decoded Temporal headers. Empty for
 /// an in-process [`crate::Temporalize::run`].
@@ -99,6 +124,13 @@ pub struct Options {
     /// Request hooks, in order; each gets the request the previous one
     /// returned.
     pub validate: Vec<ValidateFn>,
+    /// After-call hooks, in order, for every call (refused ones too).
+    pub after: Vec<AfterFn>,
+    /// The functions' task queue when a [`crate::Function`] names none
+    /// (default: the prefix and `functions`, e.g. `myapp.functions`).
+    pub function_queue: Option<String>,
+    /// Who may call which function (default: any caller with a context).
+    pub authorize_function: Option<AuthorizeFunction>,
 }
 
 impl Default for Options {
@@ -118,6 +150,9 @@ impl Default for Options {
             on_scope_miss: ScopeMiss::Silent,
             rls: None,
             validate: Vec::new(),
+            after: Vec::new(),
+            function_queue: None,
+            authorize_function: None,
         }
     }
 }
@@ -169,6 +204,43 @@ impl Options {
         self.rls = Some(config);
         self
     }
+
+    /// Add an after-call hook (see [`AfterFn`]).
+    pub fn after<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Arc<Completion>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.after.push(Arc::new(move |c| Box::pin(f(c))));
+        self
+    }
+
+    pub fn function_queue(mut self, queue: impl Into<String>) -> Self {
+        self.function_queue = Some(queue.into());
+        self
+    }
+
+    pub fn authorize_function<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Context, &str) -> bool + Send + Sync + 'static,
+    {
+        self.authorize_function = Some(Arc::new(f));
+        self
+    }
+
+    /// The functions' default queue: [`Options::function_queue`], else the
+    /// prefix and `functions`.
+    pub fn default_function_queue(&self) -> String {
+        if let Some(q) = &self.function_queue {
+            return q.clone();
+        }
+        [self.queue_prefix.as_deref(), Some("functions")]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(&self.queue_separator)
+    }
 }
 
 /// Both directions of the mapping. Plain JSON, so a client process needs no
@@ -180,6 +252,12 @@ pub struct QueueMap {
     pub by_model: BTreeMap<String, String>,
     /// task queue → the models it hosts, in registration order
     pub by_queue: BTreeMap<String, Vec<String>>,
+    /// function → task queue
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_function: BTreeMap<String, String>,
+    /// task queue → the functions it hosts, sorted
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub functions_by_queue: BTreeMap<String, Vec<String>>,
 }
 
 impl QueueMap {
@@ -192,12 +270,34 @@ impl QueueMap {
         self.by_queue.get(queue).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Every task queue in this map, sorted.
-    pub fn queues(&self) -> Vec<String> {
-        self.by_queue.keys().cloned().collect()
+    /// A function's task queue.
+    pub fn queue_for_function(&self, function: &str) -> Option<&str> {
+        self.by_function.get(function).map(String::as_str)
     }
 
-    /// All per-model activity names (`<model-service>.<op>`) served by `queue`.
+    /// Every function hosted on `queue`, sorted.
+    pub fn functions_on(&self, queue: &str) -> &[String] {
+        self.functions_by_queue
+            .get(queue)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Every task queue in this map (models' and functions'), sorted.
+    pub fn queues(&self) -> Vec<String> {
+        let mut queues: Vec<String> = self
+            .by_queue
+            .keys()
+            .chain(self.functions_by_queue.keys())
+            .cloned()
+            .collect();
+        queues.sort();
+        queues.dedup();
+        queues
+    }
+
+    /// The activity names served by `queue`: its models' per-model
+    /// activities (`<model-service>.<op>`), then its functions.
     pub fn activity_names_for_queue(&self, queue: &str) -> Vec<String> {
         let mut names = Vec::new();
         for model in self.models_on(queue) {
@@ -205,10 +305,12 @@ impl QueueMap {
                 names.push(op.activity(model));
             }
         }
+        names.extend(self.functions_on(queue).iter().cloned());
         names
     }
 
-    /// All per-model activity names across every queue in this map.
+    /// Every activity name in this map: the per-model activities, then the
+    /// functions.
     pub fn all_activity_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for model in self.by_model.keys() {
@@ -216,7 +318,15 @@ impl QueueMap {
                 names.push(op.activity(model));
             }
         }
+        names.extend(self.by_function.keys().cloned());
         names
+    }
+
+    pub(crate) fn add_function(&mut self, function: &str, queue: &str) {
+        self.by_function.insert(function.into(), queue.into());
+        let on = self.functions_by_queue.entry(queue.into()).or_default();
+        on.push(function.into());
+        on.sort();
     }
 }
 
