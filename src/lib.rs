@@ -17,17 +17,14 @@
 //!   `csv` (a CSV upload's planned rows), which execute the writes an ormize
 //!   `MutationPlugin` handed off. Each entry or row is guarded as its single
 //!   operation would be.
-//! - With the `temporal` feature, [`temporal`] wraps it: one activity per
-//!   operation (`temporalize.create`, ...), the generic workflows
-//!   (`createWorkflow`, ...), per-queue registration and a client.
+//! - With the `temporal` feature, [`temporal`] wraps it: individual per-model
+//!   activities (`<model-service>.<op>`, e.g. `task.create`,
+//!   `order-item.findAll`), separate per-model task queues, the generic
+//!   workflows (`createWorkflow`, ...), per-queue registration and a client.
 //!
 //! Every call carries a `context` (the caller); [`Options::resolve_permission`]
 //! derives the permission gate from it. Caller errors are [`Failure`]s with
 //! an [`ErrorType`] and must not be retried; database errors may be.
-//!
-//! **Activity names differ from TS temporalize** (`Task.create` there):
-//! the Rust SDK registers activities by compile-time name, so the model
-//! travels in the request. See [`names`].
 
 pub mod engine;
 pub mod guards;
@@ -39,8 +36,8 @@ pub mod temporal;
 
 pub use engine::Temporalize;
 pub use names::{
-    ActivityConfig, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request, RetryConfig,
-    SortEntry, WireDuration,
+    model_service_name, ActivityConfig, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request,
+    RetryConfig, SortEntry, WireDuration,
 };
 pub use queue::{
     build_queue_map, list_models, resolve_queue_name, Options, Origin, QueueMap, ValidateFn,

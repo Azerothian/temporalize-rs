@@ -1156,3 +1156,54 @@ fn generic_workflows_take_activity_options() {
         Some(ErrorType::Validation)
     );
 }
+
+#[test]
+fn per_model_activity_names_are_lowercase_kebab_case() {
+    use temporalize::model_service_name;
+
+    assert_eq!(model_service_name("Task"), "task");
+    assert_eq!(model_service_name("Note"), "note");
+    assert_eq!(model_service_name("OrderItem"), "order-item");
+    assert_eq!(model_service_name("HTTPRequest"), "http-request");
+    assert_eq!(model_service_name("user_profile"), "user-profile");
+    assert_eq!(model_service_name("API2Client"), "api2-client");
+
+    assert_eq!(Op::Create.activity("Task"), "task.create");
+    assert_eq!(Op::FindAll.activity("OrderItem"), "order-item.findAll");
+    assert_eq!(Op::FindByPk.activity("Note"), "note.findByPk");
+    assert_eq!(Op::from_str_name("findAll"), Some(Op::FindAll));
+    assert_eq!(Op::from_str_name("nope"), None);
+
+    // Request defaults model and context when omitted on the wire.
+    let req: Request = serde_json::from_value(json!({"input": {"name": "a"}})).unwrap();
+    assert!(req.model.is_empty());
+    assert!(req.context.is_null());
+}
+
+#[cfg(feature = "temporal")]
+#[tokio::test]
+async fn each_model_queue_registers_only_its_own_per_model_activities() {
+    use temporalize::temporal::TemporalizeActivities;
+
+    let t = Arc::new(engine(Options::default()).await);
+    let task_queue = t.queue_map().queue_for("Task").unwrap().to_string();
+    let note_queue = t.queue_map().queue_for("Note").unwrap().to_string();
+    assert_ne!(task_queue, note_queue);
+    assert_eq!(t.queue_map().models_on(&task_queue), ["Task"]);
+    assert_eq!(t.queue_map().models_on(&note_queue), ["Note"]);
+
+    let task_acts = TemporalizeActivities::new(t.clone(), &task_queue);
+    let note_acts = TemporalizeActivities::new(t.clone(), &note_queue);
+
+    let task_names = task_acts.activity_names();
+    let note_names = note_acts.activity_names();
+    assert_eq!(task_names.len(), Op::ALL.len());
+    assert_eq!(note_names.len(), Op::ALL.len());
+    assert!(task_names.iter().all(|n| n.starts_with("task.")));
+    assert!(note_names.iter().all(|n| n.starts_with("note.")));
+    assert!(task_names.contains(&"task.create".to_string()));
+    assert!(task_names.contains(&"task.findAll".to_string()));
+    assert!(note_names.contains(&"note.create".to_string()));
+    assert!(!task_names.contains(&"note.create".to_string()));
+    assert!(!note_names.contains(&"task.create".to_string()));
+}

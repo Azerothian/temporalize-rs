@@ -26,8 +26,9 @@ pub type QueueNameFn = Arc<dyn Fn(&QueueNameInput) -> String + Send + Sync>;
 pub type ResolvePermission = Arc<dyn Fn(&Context) -> Option<Arc<dyn Permission>> + Send + Sync>;
 
 /// Where a call came from: the worker's queue and, for an activity, the
-/// workflow that scheduled it. Empty for an in-process [`crate::Temporalize::run`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// workflow that scheduled it and any JSON-decoded Temporal headers. Empty for
+/// an in-process [`crate::Temporalize::run`].
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Origin {
     pub queue: Option<String>,
     pub namespace: Option<String>,
@@ -35,6 +36,9 @@ pub struct Origin {
     pub workflow_run_id: Option<String>,
     pub workflow_type: Option<String>,
     pub activity_type: Option<String>,
+    /// JSON-decoded Temporal activity headers (for example `mw-run-scope`,
+    /// `mw-run-principal`, `mw-run-dry` from a workflow engine interceptor).
+    pub headers: BTreeMap<String, serde_json::Value>,
 }
 
 /// What a [`ValidateFn`] is handed.
@@ -181,6 +185,38 @@ pub struct QueueMap {
 impl QueueMap {
     pub fn queue_for(&self, model: &str) -> Option<&str> {
         self.by_model.get(model).map(String::as_str)
+    }
+
+    /// Every model hosted on `queue`, in registration order.
+    pub fn models_on(&self, queue: &str) -> &[String] {
+        self.by_queue.get(queue).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Every task queue in this map, sorted.
+    pub fn queues(&self) -> Vec<String> {
+        self.by_queue.keys().cloned().collect()
+    }
+
+    /// All per-model activity names (`<model-service>.<op>`) served by `queue`.
+    pub fn activity_names_for_queue(&self, queue: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for model in self.models_on(queue) {
+            for op in crate::Op::ALL {
+                names.push(op.activity(model));
+            }
+        }
+        names
+    }
+
+    /// All per-model activity names across every queue in this map.
+    pub fn all_activity_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for model in self.by_model.keys() {
+            for op in crate::Op::ALL {
+                names.push(op.activity(model));
+            }
+        }
+        names
     }
 }
 
