@@ -18,21 +18,104 @@ use serde_json::Value;
 use temporalio_client::errors::WorkflowGetResultError;
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions};
 use temporalio_client::{WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_common::data_converters::RawValue;
+use temporalio_common::protos::temporal::api::common::v1::Payload;
+use temporalio_common::UntypedActivity;
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use temporalio_sdk::{ActivityOptions, Runtime, Worker, WorkerOptions};
 use temporalio_sdk::{WorkflowContext, WorkflowContextView, WorkflowResult};
+use temporalio_workflow::workflow_interceptors::{
+    CancellableWorkflowOutboundFuture, ScheduleActivityInput, ScheduleActivityResult,
+    WorkflowInterceptor, WorkflowInterceptorConstructor, WorkflowInterceptorContext, WorkflowNext,
+};
 use temporalize::temporal::{register, ClientError, CountWorkflow, ModelProxy, TemporalizeClient};
 use temporalize::{ActivityConfig, ErrorType, Failure, Op, Options, Origin, Request, Temporalize};
 
+fn json_payload(value: &Value) -> Payload {
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert("encoding".to_owned(), b"json/plain".to_vec());
+    Payload {
+        metadata,
+        data: serde_json::to_vec(value).unwrap(),
+        ..Default::default()
+    }
+}
+
+/// Minimal workflow interceptor mirroring `manageware-workflows`'s `RunCarrier`:
+/// stamps `mw-run-scope` onto outbound activity headers for `untypedHeaderCallWorkflow`.
+struct StampScopeInterceptor {
+    stamp: bool,
+}
+
+impl WorkflowInterceptor for StampScopeInterceptor {
+    fn schedule_activity(
+        &self,
+        _ctx: WorkflowInterceptorContext,
+        mut input: ScheduleActivityInput,
+        next: WorkflowNext<
+            'static,
+            ScheduleActivityInput,
+            CancellableWorkflowOutboundFuture<ScheduleActivityResult>,
+        >,
+    ) -> CancellableWorkflowOutboundFuture<ScheduleActivityResult> {
+        if self.stamp {
+            input.headers_mut().insert(
+                "mw-run-scope".to_owned(),
+                json_payload(&json!("company-42")),
+            );
+        }
+        next.run(input)
+    }
+}
+
+/// Simulates a workflow engine calling a per-model activity (`order-item.create`)
+/// by name with no `model` or `context` in the JSON args, carrying run identity
+/// in Temporal activity headers stamped by an interceptor instead.
+#[workflow]
+pub struct UntypedHeaderCallWorkflow {
+    item_queue: String,
+    sku: String,
+}
+
+#[workflow_methods]
+impl UntypedHeaderCallWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, input: (String, String)) -> Self {
+        Self {
+            item_queue: input.0,
+            sku: input.1,
+        }
+    }
+
+    #[run(name = "untypedHeaderCallWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
+        let (queue, sku) = ctx.state(|s| (s.item_queue.clone(), s.sku.clone()));
+        let arg = RawValue::new(vec![json_payload(&json!({ "input": { "sku": sku } }))]);
+        let mut opts = ActivityOptions::start_to_close_timeout(Duration::from_secs(10));
+        opts.task_queue = Some(queue);
+        let raw = ctx
+            .execute_activity(
+                UntypedActivity::new("order-item.create".to_owned()),
+                arg,
+                opts,
+            )
+            .await?;
+        let out: Value = serde_json::from_slice(&raw.payloads[0].data).unwrap();
+        Ok(out)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddNotes {
-    queue: String,
+    note_queue: String,
+    item_queue: String,
     context: Value,
     texts: Vec<String>,
 }
 
 /// An app workflow: the caller's context, carried in the workflow input,
-/// rides every activity it schedules.
+/// rides every activity it schedules across two separate model queues
+/// (`note.*` on `note_queue` and `order-item.*` on `item_queue`).
 #[workflow]
 pub struct AddNotesWorkflow {
     input: AddNotes,
@@ -48,11 +131,15 @@ impl AddNotesWorkflow {
     #[run(name = "addNotesWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
         let input = ctx.state(|s| s.input.clone());
-        let notes = ModelProxy::new("Note", input.context).on_queue(input.queue);
+        let notes = ModelProxy::new("Note", input.context.clone()).on_queue(input.note_queue);
+        let items = ModelProxy::new("OrderItem", input.context).on_queue(input.item_queue);
         for text in input.texts {
             notes.create(ctx, json!({ "text": text })).await?;
+            items.create(ctx, json!({ "sku": text })).await?;
         }
-        Ok(notes.run(ctx, Op::Count, notes.request()).await?)
+        let note_count = notes.run(ctx, Op::Count, notes.request()).await?;
+        let item_count = items.run(ctx, Op::Count, items.request()).await?;
+        Ok(json!({ "notes": note_count, "items": item_count }))
     }
 }
 
@@ -66,6 +153,21 @@ mod note {
         #[sea_orm(primary_key)]
         pub id: i32,
         pub text: String,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod order_item {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "order_items")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub sku: String,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -102,12 +204,14 @@ async fn operations_run_as_workflows_on_the_models_queue() {
     let db = Database::connect(opts).await.unwrap();
     db.get_schema_builder()
         .register(note::Entity)
+        .register(order_item::Entity)
         .apply(&db)
         .await
         .unwrap();
     let registry = Arc::new(
         Models::new()
             .model(describe::<note::Entity>("Note"))
+            .model(describe::<order_item::Entity>("OrderItem"))
             .registry()
             .unwrap(),
     );
@@ -121,17 +225,30 @@ async fn operations_run_as_workflows_on_the_models_queue() {
             .queue_prefix(prefix.clone())
             // parton's hook: sees where each call came from, refuses a
             // context it does not trust
-            .validate(move |v| {
+            .validate(move |mut v| {
                 log.lock().unwrap().push(v.origin.clone());
                 async move {
                     if v.request.context.get("forged").is_some() {
                         return Err(Failure::caller(ErrorType::Forbidden, "untrusted context"));
+                    }
+                    // When a workflow engine stamps verified headers and omits
+                    // context in the payload, derive context from Origin::headers.
+                    if v.request.context.is_null() {
+                        if let Some(scope) = v.origin.headers.get("mw-run-scope") {
+                            v.request.context = json!({ "scope": scope });
+                        }
                     }
                     Ok(v.request)
                 }
             }),
     ));
     let queue = engine.queue_map().queue_for("Note").unwrap().to_string();
+    let item_queue = engine
+        .queue_map()
+        .queue_for("OrderItem")
+        .unwrap()
+        .to_string();
+    assert_ne!(queue, item_queue);
 
     let url = temporalio_client::Url::from_str(&format!("http://{address}")).unwrap();
     let connection = Connection::connect(ConnectionOptions::new(url).build())
@@ -139,26 +256,57 @@ async fn operations_run_as_workflows_on_the_models_queue() {
         .unwrap();
     let client = Client::new(connection, ClientOptions::new(namespace).build()).unwrap();
 
-    // the worker is !Send: a blocking thread drives it
+    // One worker per model queue; each worker is !Send and runs on a blocking thread.
     let runtime = Arc::new(Runtime::from_current_tokio(Default::default()).unwrap());
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (stop_note, stopped_note) = tokio::sync::oneshot::channel::<()>();
+    let (stop_item, stopped_item) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::runtime::Handle::current();
-    let worker_client = client.clone();
-    let worker_engine = engine.clone();
-    let worker_queue = queue.clone();
-    let worker = tokio::task::spawn_blocking(move || {
-        handle.block_on(async move {
-            let mut opts = WorkerOptions::new(worker_queue.as_str()).build();
-            register(&mut opts, worker_engine, &worker_queue, false).unwrap();
-            opts.register_workflow::<AddNotesWorkflow>().unwrap();
-            let w = Worker::new(&runtime, worker_client, opts).unwrap();
-            w.run_until(async {
-                let _ = stopped.await;
+
+    let note_worker = {
+        let runtime = runtime.clone();
+        let worker_client = client.clone();
+        let worker_engine = engine.clone();
+        let worker_queue = queue.clone();
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(async move {
+                let mut opts = WorkerOptions::new(worker_queue.as_str()).build();
+                register(&mut opts, worker_engine, &worker_queue, false).unwrap();
+                opts.register_workflow::<AddNotesWorkflow>().unwrap();
+                opts.register_workflow::<UntypedHeaderCallWorkflow>()
+                    .unwrap();
+                opts.register_workflow_interceptors(vec![WorkflowInterceptorConstructor::new(
+                    |view: &WorkflowContextView| StampScopeInterceptor {
+                        stamp: view.workflow_type() == "untypedHeaderCallWorkflow",
+                    },
+                )]);
+                let w = Worker::new(&runtime, worker_client, opts).unwrap();
+                w.run_until(async {
+                    let _ = stopped_note.await;
+                })
+                .await
+                .unwrap();
             })
-            .await
-            .unwrap();
         })
-    });
+    };
+    let item_worker = {
+        let runtime = runtime.clone();
+        let worker_client = client.clone();
+        let worker_engine = engine.clone();
+        let worker_queue = item_queue.clone();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(async move {
+                let mut opts = WorkerOptions::new(worker_queue.as_str()).build();
+                register(&mut opts, worker_engine, &worker_queue, false).unwrap();
+                let w = Worker::new(&runtime, worker_client, opts).unwrap();
+                w.run_until(async {
+                    let _ = stopped_item.await;
+                })
+                .await
+                .unwrap();
+            })
+        })
+    };
 
     let t = TemporalizeClient::new(client.clone(), engine.queue_map().clone());
     let ctx = json!({ "user": { "id": 1 } });
@@ -241,16 +389,18 @@ async fn operations_run_as_workflows_on_the_models_queue() {
         other => panic!("{other:?}"),
     }
 
-    // an app workflow passes the caller's context to its activities
+    // an app workflow passes the caller's context across two separate model queues
     let add = |context: Value, id: String| {
         let client = client.clone();
         let queue = queue.clone();
+        let item_queue = item_queue.clone();
         async move {
             let handle = client
                 .start_workflow(
                     AddNotesWorkflow::run,
                     AddNotes {
-                        queue: queue.clone(),
+                        note_queue: queue.clone(),
+                        item_queue,
                         context,
                         texts: vec!["a".into(), "b".into()],
                     },
@@ -267,19 +417,40 @@ async fn operations_run_as_workflows_on_the_models_queue() {
         }
     };
     let wf_id = format!("{prefix}-add");
-    let count = add(ctx.clone(), wf_id.clone()).await.unwrap();
-    assert_eq!(count, json!(3));
+    let counts = add(ctx.clone(), wf_id.clone()).await.unwrap();
+    assert_eq!(counts, json!({ "notes": 3, "items": 2 }));
     {
         let seen = origins.lock().unwrap();
         let from_app: Vec<&Origin> = seen
             .iter()
             .filter(|o| o.workflow_id.as_deref() == Some(wf_id.as_str()))
             .collect();
-        assert_eq!(from_app.len(), 3, "{seen:?}");
-        assert!(from_app
+        // 2 note.create + 2 order-item.create + 1 note.count + 1 order-item.count
+        assert_eq!(from_app.len(), 6, "{seen:?}");
+        let note_calls: Vec<&Origin> = from_app
             .iter()
-            .all(|o| o.workflow_type.as_deref() == Some("addNotesWorkflow")
-                && o.queue.as_deref() == Some(queue.as_str())));
+            .copied()
+            .filter(|o| o.queue.as_deref() == Some(queue.as_str()))
+            .collect();
+        let item_calls: Vec<&Origin> = from_app
+            .iter()
+            .copied()
+            .filter(|o| o.queue.as_deref() == Some(item_queue.as_str()))
+            .collect();
+        assert_eq!(note_calls.len(), 3, "{note_calls:?}");
+        assert_eq!(item_calls.len(), 3, "{item_calls:?}");
+        assert!(note_calls.iter().all(|o| {
+            o.workflow_type.as_deref() == Some("addNotesWorkflow")
+                && o.activity_type
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with("note."))
+        }));
+        assert!(item_calls.iter().all(|o| {
+            o.workflow_type.as_deref() == Some("addNotesWorkflow")
+                && o.activity_type
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with("order-item."))
+        }));
     }
     // a whole mutation, as a plugin hands one off
     let m = run(
@@ -293,6 +464,43 @@ async fn operations_run_as_workflows_on_the_models_queue() {
     .unwrap();
     assert_eq!(m[0]["text"], "m");
 
+    // calling `order-item.create` by name with no `model` or `context` in the
+    // payload infers `OrderItem` from the activity name and derives `context`
+    // from `Origin::headers`
+    let untyped_id = format!("{prefix}-untyped");
+    let untyped_handle = client
+        .start_workflow(
+            UntypedHeaderCallWorkflow::run,
+            (item_queue.clone(), "header-sku".to_owned()),
+            WorkflowStartOptions::new(queue.as_str(), untyped_id.as_str()).build(),
+        )
+        .await
+        .unwrap();
+    let untyped_out = tokio::time::timeout(
+        Duration::from_secs(30),
+        untyped_handle.get_result(WorkflowGetResultOptions::default()),
+    )
+    .await
+    .expect("untyped header call finished")
+    .unwrap();
+    assert_eq!(untyped_out[0]["sku"], "header-sku");
+    {
+        let seen = origins.lock().unwrap();
+        let hdr_origin = seen
+            .iter()
+            .find(|o| o.workflow_id.as_deref() == Some(untyped_id.as_str()))
+            .expect("origin recorded for untyped call");
+        assert_eq!(
+            hdr_origin.activity_type.as_deref(),
+            Some("order-item.create")
+        );
+        assert_eq!(hdr_origin.queue.as_deref(), Some(item_queue.as_str()));
+        assert_eq!(
+            hdr_origin.headers.get("mw-run-scope"),
+            Some(&json!("company-42"))
+        );
+    }
+
     // the hook refuses an untrusted context, and the workflow fails with it
     let refused = add(json!({"forged": true}), format!("{prefix}-forged"))
         .await
@@ -302,9 +510,14 @@ async fn operations_run_as_workflows_on_the_models_queue() {
         "{refused:?}"
     );
 
-    let _ = stop.send(());
-    tokio::time::timeout(Duration::from_secs(30), worker)
+    let _ = stop_note.send(());
+    let _ = stop_item.send(());
+    tokio::time::timeout(Duration::from_secs(30), note_worker)
         .await
-        .expect("the worker stopped")
+        .expect("the note worker stopped")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), item_worker)
+        .await
+        .expect("the item worker stopped")
         .unwrap();
 }

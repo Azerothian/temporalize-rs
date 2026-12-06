@@ -89,11 +89,17 @@ is data anyone who can start a workflow can write: verify contexts here.
 
 ## Differences from TS temporalize
 
-- **Activity names.** TS registers one activity per model (`Task.create`).
-  The Rust SDK registers activities by compile-time name, so there is one
-  per operation (`temporalize.create`) and the request names the model.
-  Queues are still per model, and a worker refuses models its queue does not
-  host. Workflow names match TS (`createWorkflow`, ...).
+- **Activity names.** Like TS temporalize, each model gets its own per-model
+  activities on its own task queue (`<model-service>.<op>`, e.g. `task.create`,
+  `order-item.findAll`), using lowercase kebab-case service names (`[a-z][a-z0-9-]*`)
+  so workflow DSLs can call and route them directly by model service name.
+  Callers may omit `model` on the wire (it is inferred from the activity name),
+  and workers only register activities for the model(s) hosted on their queue.
+  Workflow names match TS (`createWorkflow`, ...).
+- **Header forwarding.** `Origin::headers` carries JSON-decoded Temporal
+  activity headers into `Options::validate` hooks, so hosts using header-based
+  run identity (such as `mw-run-scope` / `mw-run-principal`) can populate
+  `Request::context` inside `validate` without trusting workflow input.
 - **No Zod.** Input is checked field by field against the permission's input
   gates; an unknown or denied key is an error rather than silently stripped.
 - **Stricter filters.** An unknown filter / order field is refused even

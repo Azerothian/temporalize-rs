@@ -1,29 +1,37 @@
-//! The Temporal half (feature `temporal`): one activity per operation, the
-//! generic workflows, worker registration and a client.
+//! The Temporal half (feature `temporal`): per-model activities, generic
+//! workflows, worker registration and a client.
 //!
-//! - **Activities** `temporalize.<op>` ([`TemporalizeActivities`]) take a
-//!   [`Request`] and return JSON. A caller error is a non-retryable
-//!   `ApplicationFailure` whose type is the [`ErrorType`] name; a database
-//!   error is retryable.
+//! - **Activities** `<model-service>.<op>` ([`TemporalizeActivities`], e.g.
+//!   `task.create`, `order-item.findAll`) are registered dynamically for each
+//!   model hosted on the worker's queue. Each takes a [`Request`] (where
+//!   `model` may be omitted and is inferred from the activity name) and
+//!   returns JSON. A caller error is a non-retryable `ApplicationFailure`
+//!   whose type is the [`ErrorType`] name; a database error is retryable.
 //! - **Workflows** `<op>Workflow` (TS names: `createWorkflow`,
 //!   `findAllWorkflow`, ..., plus `mutateWorkflow` and `csvWorkflow`) run
-//!   their one activity on the model's queue, with the request's
+//!   the model's activity on the model's queue, with the request's
 //!   `activityOptions` (default: a 60 s start-to-close timeout).
-//!   Write your own workflows for real orchestration, calling the activities
-//!   (`TemporalizeActivities::create`, ...) directly.
-//! - [`register`] puts both on a worker for one queue;
+//!   Write your own workflows for real orchestration, calling activities
+//!   through [`ModelProxy`] or by name (`<model-service>.<op>`).
+//! - [`register`] puts both on a worker for one model queue;
 //!   [`TemporalizeClient`] runs an operation's workflow on the model's queue.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use serde_json::Value;
 use temporalio_client::errors::WorkflowGetResultError;
 use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
 use temporalio_common::error::{ApplicationFailure, IncomingError};
-use temporalio_common::{ActivityCloseTimeouts, RetryPolicy};
-use temporalio_macros::{activities, workflow, workflow_methods};
-use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_common::protos::temporal::api::common::v1::Payload;
+use temporalio_common::{ActivityCloseTimeouts, ActivityDefinition, RetryPolicy};
+use temporalio_macros::{workflow, workflow_methods};
+use temporalio_sdk::activities::{
+    ActivityContext, ActivityDefinitions, ActivityError, ActivityImplementer, ExecutableActivity,
+};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, WorkerOptions, WorkflowContext, WorkflowContextView,
     WorkflowResult,
@@ -97,28 +105,134 @@ pub fn activity_options(config: Option<&ActivityConfig>) -> Result<ActivityOptio
     Ok(o)
 }
 
-/// The activities for one task queue: every operation, refusing models the
-/// queue does not host.
+/// Dynamic activity definition for one per-model operation
+/// (`<model-service>.<op>`): `Request` in, JSON `Value` out.
+///
+/// Used both for worker registration (via [`TemporalizeActivities`]) and for
+/// invoking per-model activities from workflow code ([`ModelProxy`] and the
+/// generic workflows).
+#[derive(Debug, Clone)]
+pub struct ModelActivity(String);
+
+impl ModelActivity {
+    /// Activity definition for `op` on `model` (`op.activity(model)`).
+    pub fn new(model: &str, op: Op) -> Self {
+        ModelActivity(op.activity(model))
+    }
+}
+
+impl ActivityDefinition for ModelActivity {
+    type Input = Request;
+    type Output = Value;
+
+    fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+thread_local! {
+    /// Holds the activity name being inserted into `ActivityDefinitions` during
+    /// `TemporalizeActivities::register_all`. `register_activity` reads
+    /// `ModelActivity::definition().name()` synchronously on the same thread.
+    static REGISTERING_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+impl ExecutableActivity for ModelActivity {
+    type Implementer = TemporalizeActivities;
+    const REQUIRES_INSTANCE: bool = true;
+
+    fn definition() -> Self {
+        let name = REGISTERING_NAME
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(|| "<temporalize-dynamic>".to_owned());
+        ModelActivity(name)
+    }
+
+    fn execute(
+        receiver: Option<Arc<Self::Implementer>>,
+        ctx: ActivityContext,
+        input: Self::Input,
+    ) -> BoxFuture<'static, Result<Self::Output, ActivityError>> {
+        let Some(this) = receiver else {
+            return Box::pin(async {
+                Err(to_activity_error(Failure::transient(
+                    "temporalize: missing TemporalizeActivities instance",
+                )))
+            });
+        };
+        Box::pin(async move { this.dispatch(ctx, input).await })
+    }
+}
+
+fn decode_headers(headers: &HashMap<String, Payload>) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for (k, payload) in headers {
+        if let Ok(value) = serde_json::from_slice::<Value>(&payload.data) {
+            out.insert(k.clone(), value);
+        }
+    }
+    out
+}
+
+/// The per-model activities hosted on one task queue: registers
+/// `<model-service>.<op>` for every model assigned to `queue` in the engine's
+/// [`QueueMap`], and refuses models the queue does not host.
 pub struct TemporalizeActivities {
     engine: Arc<Temporalize>,
     queue: String,
+    /// `activity_name` → `(canonical_model_name, op)`
+    dispatch: BTreeMap<String, (String, Op)>,
 }
 
 impl TemporalizeActivities {
     pub fn new(engine: Arc<Temporalize>, queue: impl Into<String>) -> Self {
+        let queue = queue.into();
+        let mut dispatch = BTreeMap::new();
+        for model in engine.queue_map().models_on(&queue) {
+            for op in Op::ALL {
+                dispatch.insert(op.activity(model), (model.clone(), op));
+            }
+        }
         TemporalizeActivities {
             engine,
-            queue: queue.into(),
+            queue,
+            dispatch,
         }
     }
 
-    async fn run(
+    /// The per-model activity names registered on this worker's queue, sorted.
+    pub fn activity_names(&self) -> Vec<String> {
+        self.dispatch.keys().cloned().collect()
+    }
+
+    async fn dispatch(
         &self,
-        ctx: &ActivityContext,
-        op: Op,
-        req: Request,
+        ctx: ActivityContext,
+        mut req: Request,
     ) -> Result<Value, ActivityError> {
         let info = ctx.info();
+        let Some((bound_model, op)) = self.dispatch.get(&info.activity_type) else {
+            return Err(to_activity_error(Failure::caller(
+                ErrorType::UnknownModel,
+                format!(
+                    "temporalize: activity '{}' is not hosted on queue '{}'",
+                    info.activity_type, self.queue
+                ),
+            )));
+        };
+
+        if req.model.is_empty() {
+            req.model = bound_model.clone();
+        } else if self.engine.resolve(&req.model) != Some(bound_model.as_str()) {
+            return Err(to_activity_error(Failure::caller(
+                ErrorType::UnknownModel,
+                format!(
+                    "temporalize: unknown or not permitted model '{}'",
+                    req.model
+                ),
+            )));
+        }
+
         let origin = Origin {
             queue: Some(self.queue.clone()),
             namespace: Some(info.namespace.clone()),
@@ -126,129 +240,32 @@ impl TemporalizeActivities {
             workflow_run_id: info.workflow_run_id.clone(),
             workflow_type: info.workflow_type.clone(),
             activity_type: Some(info.activity_type.clone()),
+            headers: decode_headers(ctx.headers()),
         };
+
         self.engine
-            .run_from(origin, op, req)
+            .run_from(origin, *op, req)
             .await
             .map_err(to_activity_error)
     }
 }
 
-#[activities]
-impl TemporalizeActivities {
-    #[activity(name = "temporalize.create")]
-    pub async fn create(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Create, req).await
-    }
-
-    #[activity(name = "temporalize.findAll")]
-    pub async fn find_all(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::FindAll, req).await
-    }
-
-    #[activity(name = "temporalize.findOne")]
-    pub async fn find_one(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::FindOne, req).await
-    }
-
-    #[activity(name = "temporalize.findByPk")]
-    pub async fn find_by_pk(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::FindByPk, req).await
-    }
-
-    #[activity(name = "temporalize.count")]
-    pub async fn count(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Count, req).await
-    }
-
-    #[activity(name = "temporalize.update")]
-    pub async fn update(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Update, req).await
-    }
-
-    #[activity(name = "temporalize.destroy")]
-    pub async fn destroy(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Destroy, req).await
-    }
-
-    #[activity(name = "temporalize.select")]
-    pub async fn select(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Select, req).await
-    }
-
-    #[activity(name = "temporalize.classMethod")]
-    pub async fn class_method(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::ClassMethod, req).await
-    }
-
-    #[activity(name = "temporalize.mutate")]
-    pub async fn mutate(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Mutate, req).await
-    }
-
-    #[activity(name = "temporalize.csv")]
-    pub async fn csv(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::Csv, req).await
-    }
-
-    #[activity(name = "temporalize.instanceMethod")]
-    pub async fn instance_method(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        req: Request,
-    ) -> Result<Value, ActivityError> {
-        self.run(&ctx, Op::InstanceMethod, req).await
+impl ActivityImplementer for TemporalizeActivities {
+    fn register_all(self: Arc<Self>, defs: &mut ActivityDefinitions) {
+        for name in self.dispatch.keys() {
+            REGISTERING_NAME.with(|cell| {
+                *cell.borrow_mut() = Some(name.clone());
+            });
+            defs.register_activity::<ModelActivity>(Arc::clone(&self));
+        }
     }
 }
 
-/// One generic workflow per operation: run its activity, return its result.
+/// One generic workflow per operation: run the model's activity on the
+/// workflow's own queue, return its result.
 macro_rules! generic_workflow {
-    ($ty:ident, $name:literal, $activity:path) => {
-        #[doc = concat!("`", $name, "`: runs `", stringify!($activity), "` once.")]
+    ($ty:ident, $name:literal, $op:expr) => {
+        #[doc = concat!("`", $name, "`: runs the model's `", stringify!($op), "` activity once.")]
         #[workflow]
         pub struct $ty {
             req: Request,
@@ -264,72 +281,47 @@ macro_rules! generic_workflow {
             #[run(name = $name)]
             pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Value> {
                 let req = ctx.state(|s| s.req.clone());
+                if req.model.is_empty() {
+                    return Err(application_failure(&Failure::caller(
+                        ErrorType::UnknownModel,
+                        "temporalize: request is missing model",
+                    ))
+                    .into());
+                }
                 let options = activity_options(req.activity_options.as_ref())
                     .map_err(|f| application_failure(&f))?;
-                let out = ctx.execute_activity($activity, req, options).await?;
+                let activity = ModelActivity::new(&req.model, $op);
+                let out = ctx.execute_activity(activity, req, options).await?;
                 Ok(out)
             }
         }
     };
 }
 
-generic_workflow!(
-    CreateWorkflow,
-    "createWorkflow",
-    TemporalizeActivities::create
-);
-generic_workflow!(
-    FindAllWorkflow,
-    "findAllWorkflow",
-    TemporalizeActivities::find_all
-);
-generic_workflow!(
-    FindOneWorkflow,
-    "findOneWorkflow",
-    TemporalizeActivities::find_one
-);
-generic_workflow!(
-    FindByPkWorkflow,
-    "findByPkWorkflow",
-    TemporalizeActivities::find_by_pk
-);
-generic_workflow!(CountWorkflow, "countWorkflow", TemporalizeActivities::count);
-generic_workflow!(
-    UpdateWorkflow,
-    "updateWorkflow",
-    TemporalizeActivities::update
-);
-generic_workflow!(
-    DestroyWorkflow,
-    "destroyWorkflow",
-    TemporalizeActivities::destroy
-);
-generic_workflow!(
-    SelectWorkflow,
-    "selectWorkflow",
-    TemporalizeActivities::select
-);
-generic_workflow!(
-    ClassMethodWorkflow,
-    "classMethodWorkflow",
-    TemporalizeActivities::class_method
-);
-generic_workflow!(
-    MutateWorkflow,
-    "mutateWorkflow",
-    TemporalizeActivities::mutate
-);
-generic_workflow!(CsvWorkflow, "csvWorkflow", TemporalizeActivities::csv);
+generic_workflow!(CreateWorkflow, "createWorkflow", Op::Create);
+generic_workflow!(FindAllWorkflow, "findAllWorkflow", Op::FindAll);
+generic_workflow!(FindOneWorkflow, "findOneWorkflow", Op::FindOne);
+generic_workflow!(FindByPkWorkflow, "findByPkWorkflow", Op::FindByPk);
+generic_workflow!(CountWorkflow, "countWorkflow", Op::Count);
+generic_workflow!(UpdateWorkflow, "updateWorkflow", Op::Update);
+generic_workflow!(DestroyWorkflow, "destroyWorkflow", Op::Destroy);
+generic_workflow!(SelectWorkflow, "selectWorkflow", Op::Select);
+generic_workflow!(ClassMethodWorkflow, "classMethodWorkflow", Op::ClassMethod);
+generic_workflow!(MutateWorkflow, "mutateWorkflow", Op::Mutate);
+generic_workflow!(CsvWorkflow, "csvWorkflow", Op::Csv);
 generic_workflow!(
     InstanceMethodWorkflow,
     "instanceMethodWorkflow",
-    TemporalizeActivities::instance_method
+    Op::InstanceMethod
 );
 
 /// A model's operations from workflow code (TS `createModelProxy`), with the
 /// caller's context attached to every call. The context travels in the
 /// activity's request, so it reaches the request hooks
 /// ([`crate::Options::validate`]) and the permission gate on the worker.
+///
+/// Each operation schedules the model's own activity (`<model-service>.<op>`,
+/// e.g. `item.create`, `grant.create`) on the model's queue.
 ///
 /// ```ignore
 /// #[run]
@@ -405,57 +397,9 @@ impl ModelProxy {
             context: self.context.clone(),
             ..req
         };
-        let o = self.options.clone();
-        match op {
-            Op::Create => {
-                ctx.execute_activity(TemporalizeActivities::create, req, o)
-                    .await
-            }
-            Op::FindAll => {
-                ctx.execute_activity(TemporalizeActivities::find_all, req, o)
-                    .await
-            }
-            Op::FindOne => {
-                ctx.execute_activity(TemporalizeActivities::find_one, req, o)
-                    .await
-            }
-            Op::FindByPk => {
-                ctx.execute_activity(TemporalizeActivities::find_by_pk, req, o)
-                    .await
-            }
-            Op::Count => {
-                ctx.execute_activity(TemporalizeActivities::count, req, o)
-                    .await
-            }
-            Op::Update => {
-                ctx.execute_activity(TemporalizeActivities::update, req, o)
-                    .await
-            }
-            Op::Destroy => {
-                ctx.execute_activity(TemporalizeActivities::destroy, req, o)
-                    .await
-            }
-            Op::Select => {
-                ctx.execute_activity(TemporalizeActivities::select, req, o)
-                    .await
-            }
-            Op::ClassMethod => {
-                ctx.execute_activity(TemporalizeActivities::class_method, req, o)
-                    .await
-            }
-            Op::InstanceMethod => {
-                ctx.execute_activity(TemporalizeActivities::instance_method, req, o)
-                    .await
-            }
-            Op::Mutate => {
-                ctx.execute_activity(TemporalizeActivities::mutate, req, o)
-                    .await
-            }
-            Op::Csv => {
-                ctx.execute_activity(TemporalizeActivities::csv, req, o)
-                    .await
-            }
-        }
+        let activity = ModelActivity::new(&self.model, op);
+        ctx.execute_activity(activity, req, self.options.clone())
+            .await
     }
 
     pub async fn create<W>(
@@ -527,8 +471,8 @@ impl ModelProxy {
     }
 }
 
-/// Register the activities for `queue` and, unless `activities_only`, the
-/// generic workflows, on a worker polling `queue`.
+/// Register the per-model activities hosted on `queue` and, unless
+/// `activities_only`, the generic workflows, on a worker polling `queue`.
 pub fn register(
     opts: &mut WorkerOptions,
     engine: Arc<Temporalize>,
