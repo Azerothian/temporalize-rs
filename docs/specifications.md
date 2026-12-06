@@ -56,7 +56,7 @@ under `tests/` decide.
 | **Scope** | ormize's row scope from `permission.scope` | `ormize::scope::ScopeCx`, built per call |
 | **Queue map** | `buildQueueMap` | `temporalize::QueueMap` (model ↔ task queue, plain JSON) |
 | **Request hook** | — | `Options::validate`, a list of `ValidateFn` (§10) |
-| **Activity** | one per model and operation (`Task.create`) | one per operation (`temporalize.create`); the request names the model (§13.1) |
+| **Activity** | one per model and operation (`Task.create`) | one per model and operation (`<model-service>.<op>`, e.g. `task.create`, `order-item.findAll`) (§13.1) |
 | **Generic workflow** | `createWorkflow`, … | the same names, one per operation (§13.2) |
 | **Model proxy** | `createModelProxy(model)` | `temporal::ModelProxy` (§13.4) |
 | **Client** | `createTemporalizeClient` | `temporal::TemporalizeClient` (§13.5) |
@@ -101,9 +101,10 @@ pub enum Op { Create, FindAll, FindOne, FindByPk, Count, Update, Destroy,
               Select, ClassMethod, InstanceMethod, Mutate, Csv }
 impl Op {
     pub const ALL: [Op; 12];
-    pub fn as_str(self) -> &'static str;   // "findAll"
-    pub fn activity(self) -> String;       // "temporalize.findAll"
-    pub fn workflow(self) -> String;       // "findAllWorkflow"
+    pub fn as_str(self) -> &'static str;            // "findAll"
+    pub fn from_str_name(name: &str) -> Option<Op>;
+    pub fn activity(self, model: &str) -> String;   // "order-item.findAll"
+    pub fn workflow(self) -> String;                // "findAllWorkflow"
     pub fn mutating(self) -> bool;
 }
 ```
@@ -793,28 +794,20 @@ Everything here needs the `temporal` feature.
 ### 13.1 Activities
 
 `TemporalizeActivities::new(engine: Arc<Temporalize>, queue)` holds the
-engine and the queue its worker polls. One activity per operation, each
-taking a `Request` and returning `serde_json::Value`:
+engine and the queue its worker polls. For every model assigned to `queue` in
+the engine's `QueueMap`, it dynamically registers twelve per-model activities
+named `Op::activity(model)` (`<model-service>.<op>`, e.g. `task.create`,
+`order-item.findAll`), each taking a `Request` and returning
+`serde_json::Value`.
 
-| Activity name | Method |
-| --- | --- |
-| `temporalize.create` | `create` |
-| `temporalize.findAll` | `find_all` |
-| `temporalize.findOne` | `find_one` |
-| `temporalize.findByPk` | `find_by_pk` |
-| `temporalize.count` | `count` |
-| `temporalize.update` | `update` |
-| `temporalize.destroy` | `destroy` |
-| `temporalize.select` | `select` |
-| `temporalize.classMethod` | `class_method` |
-| `temporalize.instanceMethod` | `instance_method` |
-| `temporalize.mutate` | `mutate` |
-| `temporalize.csv` | `csv` |
-
-The names equal `Op::activity()`. Each activity calls
-`engine.run_from(origin, op, req)` with the origin of §10, so the request
-hooks run and a model the worker's queue does not host is refused as
-`UnknownModel`. Failures map as §11.3.
+- When `Request::model` is omitted on the wire, the activity fills it from the
+  activity's bound model; if `Request::model` names a different model, the
+  activity fails with `TemporalizeUnknownModel`.
+- `Origin::headers` carries JSON-decoded Temporal activity headers into
+  `Options::validate` hooks.
+- Each activity calls `engine.run_from(origin, op, req)` with the origin of
+  §10, so request hooks run and a model the worker's queue does not host is
+  refused as `UnknownModel`. Failures map as §11.3.
 
 ### 13.2 Generic workflows
 

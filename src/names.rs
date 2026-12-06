@@ -1,15 +1,53 @@
 //! The wire contract both halves share: operation, activity and workflow
 //! names, request shapes and error types.
 //!
-//! **One difference from TS temporalize.** It registers an activity per model
-//! (`Task.create`); the Rust Temporal SDK only registers activities whose
-//! names are fixed at compile time, while models come from a registry at run
-//! time. So each operation is one activity (`temporalize.create`) and the
-//! request names the model. Queues are still per model, and a worker refuses
-//! a model its queue does not host.
+//! Each model gets its own task queue and its own per-model activity names
+//! (`<model-service>.<op>`, e.g. `task.create`, `order-item.findAll`), matching
+//! the lowercase kebab-case `<service>.<verb>` grammar used by workflow DSLs.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+/// Convert a model name into its lowercase kebab-case activity service prefix
+/// (`[a-z][a-z0-9-]*`):
+///
+/// - `"Task"` → `"task"`
+/// - `"OrderItem"` → `"order-item"`
+/// - `"HTTPRequest"` → `"http-request"`
+/// - `"user_profile"` → `"user-profile"`
+pub fn model_service_name(model: &str) -> String {
+    let chars: Vec<char> = model.chars().collect();
+    let mut out = String::with_capacity(model.len() + 4);
+    let mut prev_hyphen = true;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' || c == '-' || c.is_whitespace() {
+            if !prev_hyphen {
+                out.push('-');
+                prev_hyphen = true;
+            }
+            continue;
+        }
+        if !c.is_ascii_alphanumeric() {
+            continue;
+        }
+        if c.is_ascii_uppercase() && !prev_hyphen {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1).copied();
+            let boundary = prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                    && next.is_some_and(|n| n.is_ascii_lowercase()));
+            if boundary {
+                out.push('-');
+            }
+        }
+        out.push(c.to_ascii_lowercase());
+        prev_hyphen = false;
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
 
 /// An operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,9 +106,15 @@ impl Op {
         }
     }
 
-    /// The activity that runs it: `temporalize.findAll`.
-    pub fn activity(self) -> String {
-        format!("temporalize.{}", self.as_str())
+    /// Parse an operation from its camelCase name (`"findAll"`).
+    pub fn from_str_name(name: &str) -> Option<Op> {
+        Self::ALL.into_iter().find(|op| op.as_str() == name)
+    }
+
+    /// The per-model activity name that runs this operation:
+    /// `<model-service>.<op>` (e.g. `task.create`, `order-item.findAll`).
+    pub fn activity(self, model: &str) -> String {
+        format!("{}.{}", model_service_name(model), self.as_str())
     }
 
     /// The generic workflow that runs it: `findAllWorkflow` (TS names).
@@ -196,7 +240,14 @@ pub enum SortEntry {
 #[serde(rename_all = "camelCase")]
 pub struct Request {
     /// The model (resolved case-insensitively; unknown names are refused).
+    /// May be omitted when calling a per-model activity (the activity name
+    /// supplies the model).
+    #[serde(default)]
     pub model: String,
+    /// The caller's context (must be an object by the time guards run; may be
+    /// omitted on the wire when a `validate` hook populates it from
+    /// [`crate::Origin::headers`]).
+    #[serde(default)]
     pub context: Value,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "where")]
     pub where_: Option<Value>,
