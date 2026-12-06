@@ -2001,7 +2001,7 @@ dependencies = [
 [[package]]
 name = "ormize"
 version = "0.1.0"
-source = "git+https://github.com/Azerothian/ormize-rs?rev=f070131529fc1fcbd07c563573d78c42f5c24c69#f070131529fc1fcbd07c563573d78c42f5c24c69"
+source = "git+https://github.com/Azerothian/ormize-rs?rev=760ad2c62ab2cfd099a3c0838e72d40de9a9db7e#760ad2c62ab2cfd099a3c0838e72d40de9a9db7e"
 dependencies = [
  "base64 0.22.1",
  "chrono",
