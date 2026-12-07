@@ -131,6 +131,13 @@ pub struct Options {
     pub function_queue: Option<String>,
     /// Who may call which function (default: any caller with a context).
     pub authorize_function: Option<AuthorizeFunction>,
+    /// The task queue the generic workflows (and `functionWorkflow`) run on,
+    /// apart from their activities (default none: each workflow runs on its
+    /// model's or function's queue, as its activity does). Recorded in the
+    /// [`QueueMap`], so a client starts workflows there and has each
+    /// workflow schedule its activity on the model's or function's queue
+    /// ([`crate::Request::activity_queue`]).
+    pub workflow_queue: Option<String>,
 }
 
 impl Default for Options {
@@ -153,6 +160,7 @@ impl Default for Options {
             after: Vec::new(),
             function_queue: None,
             authorize_function: None,
+            workflow_queue: None,
         }
     }
 }
@@ -220,6 +228,12 @@ impl Options {
         self
     }
 
+    /// Run the generic workflows on `queue` (see [`Options::workflow_queue`]).
+    pub fn workflow_queue(mut self, queue: impl Into<String>) -> Self {
+        self.workflow_queue = Some(queue.into());
+        self
+    }
+
     pub fn authorize_function<F>(mut self, f: F) -> Self
     where
         F: Fn(&Context, &str) -> bool + Send + Sync + 'static,
@@ -258,6 +272,10 @@ pub struct QueueMap {
     /// task queue → the functions it hosts, sorted
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub functions_by_queue: BTreeMap<String, Vec<String>>,
+    /// The generic workflows' own queue ([`Options::workflow_queue`]); none:
+    /// each runs on its activity's queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_queue: Option<String>,
 }
 
 impl QueueMap {
@@ -283,7 +301,14 @@ impl QueueMap {
             .unwrap_or(&[])
     }
 
-    /// Every task queue in this map (models' and functions'), sorted.
+    /// The queue a call's generic workflow runs on: the workflow queue, else
+    /// `activity_queue` (the model's or function's).
+    pub fn workflow_queue_for<'a>(&'a self, activity_queue: &'a str) -> &'a str {
+        self.workflow_queue.as_deref().unwrap_or(activity_queue)
+    }
+
+    /// Every activity task queue in this map (models' and functions'),
+    /// sorted; the workflow queue is [`QueueMap::workflow_queue`].
     pub fn queues(&self) -> Vec<String> {
         let mut queues: Vec<String> = self
             .by_queue
@@ -381,7 +406,10 @@ pub fn resolve_queue_name(model: &str, backend: Backend, options: &Options) -> S
 
 /// The map for every allowed model.
 pub fn build_queue_map(registry: &Registry, backend: Backend, options: &Options) -> QueueMap {
-    let mut map = QueueMap::default();
+    let mut map = QueueMap {
+        workflow_queue: options.workflow_queue.clone(),
+        ..Default::default()
+    };
     for model in list_models(registry, options) {
         let queue = resolve_queue_name(&model, backend, options);
         map.by_queue

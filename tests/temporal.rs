@@ -17,7 +17,9 @@ use serde_json::json;
 use serde_json::Value;
 use temporalio_client::errors::WorkflowGetResultError;
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions};
-use temporalio_client::{WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_client::{
+    UntypedWorkflow, WorkflowFetchHistoryOptions, WorkflowGetResultOptions, WorkflowStartOptions,
+};
 use temporalio_common::data_converters::RawValue;
 use temporalio_common::protos::temporal::api::common::v1::Payload;
 use temporalio_common::UntypedActivity;
@@ -568,4 +570,250 @@ async fn operations_run_as_workflows_on_the_models_queue() {
         .await
         .expect("the item worker stopped")
         .unwrap();
+}
+
+/// A worker that polls `queue` with what `setup` registers, on a blocking
+/// thread; stopped by the returned sender.
+fn spawn_worker(
+    runtime: Arc<Runtime>,
+    client: Client,
+    queue: String,
+    identity: String,
+    setup: impl FnOnce(&mut WorkerOptions) + Send + 'static,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::runtime::Handle::current();
+    let task = tokio::task::spawn_blocking(move || {
+        handle.block_on(async move {
+            let mut opts = WorkerOptions::new(queue.as_str())
+                .client_identity_override(identity)
+                .build();
+            setup(&mut opts);
+            let w = Worker::new(&runtime, client, opts).unwrap();
+            w.run_until(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        })
+    });
+    (stop, task)
+}
+
+/// Workflows on a queue of their own (`<prefix>.wf`), polled by a worker
+/// that registers only the workflows; the `Note` and `OrderItem` activities
+/// and a function each on their own queue, polled by activity-only
+/// workers. Each activity runs on its own queue (the worker's queue, and
+/// the worker identity in the history), the workflow on `wf`.
+#[tokio::test(flavor = "multi_thread")]
+async fn workflows_on_a_queue_of_their_own_and_activities_on_theirs() {
+    let Some((address, namespace)) = env() else {
+        return;
+    };
+    let mut opts = ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1).sqlx_logging(false);
+    let db = Database::connect(opts).await.unwrap();
+    db.get_schema_builder()
+        .register(note::Entity)
+        .register(order_item::Entity)
+        .apply(&db)
+        .await
+        .unwrap();
+    let registry = Arc::new(
+        Models::new()
+            .model(describe::<note::Entity>("Note"))
+            .model(describe::<order_item::Entity>("OrderItem"))
+            .registry()
+            .unwrap(),
+    );
+    let prefix = format!("tzq-{}", unique());
+    let wf_queue = format!("{prefix}.wf");
+    let origins: Arc<std::sync::Mutex<Vec<Origin>>> = Default::default();
+    let log = origins.clone();
+    let engine = Temporalize::new(
+        registry,
+        ormize::adapter::sea_orm::pool(db),
+        Options::default()
+            .queue_prefix(prefix.clone())
+            .workflow_queue(wf_queue.clone())
+            .validate(move |v| {
+                log.lock().unwrap().push(v.origin.clone());
+                async move { Ok(v.request) }
+            }),
+    )
+    .function(Function::write(
+        "notes.add_two",
+        handler(|cx, input| {
+            Box::pin(async move {
+                for n in ["1", "2"] {
+                    let text = format!("{}{n}", input["text"].as_str().unwrap_or(""));
+                    cx.run(
+                        Op::Create,
+                        Request::new("Note", Value::Null).input(json!({ "text": text })),
+                    )
+                    .await?;
+                }
+                cx.run(Op::Count, Request::new("Note", Value::Null)).await
+            })
+        }),
+    ))
+    .unwrap();
+    let engine = Arc::new(engine);
+    let map = engine.queue_map().clone();
+    let note_queue = map.queue_for("Note").unwrap().to_string();
+    let item_queue = map.queue_for("OrderItem").unwrap().to_string();
+    let fn_queue = map.queue_for_function("notes.add_two").unwrap().to_string();
+    assert_eq!(map.workflow_queue.as_deref(), Some(wf_queue.as_str()));
+    assert_eq!(fn_queue, format!("{prefix}.functions"));
+    let mut distinct = vec![&wf_queue, &note_queue, &item_queue, &fn_queue];
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4);
+
+    let url = temporalio_client::Url::from_str(&format!("http://{address}")).unwrap();
+    let connection = Connection::connect(ConnectionOptions::new(url).build())
+        .await
+        .unwrap();
+    let client = Client::new(connection, ClientOptions::new(namespace).build()).unwrap();
+    let runtime = Arc::new(Runtime::from_current_tokio(Default::default()).unwrap());
+
+    // the workflow worker: workflows only, no activities
+    let (stop_wf, wf_task) = spawn_worker(
+        runtime.clone(),
+        client.clone(),
+        wf_queue.clone(),
+        format!("{prefix}-wf-worker"),
+        |o| temporalize::temporal::register_workflows(o).unwrap(),
+    );
+    // the activity workers: activities only
+    let mut workers = vec![(stop_wf, wf_task)];
+    for q in [&note_queue, &item_queue, &fn_queue] {
+        let e = engine.clone();
+        let queue = q.clone();
+        workers.push(spawn_worker(
+            runtime.clone(),
+            client.clone(),
+            q.clone(),
+            format!("{q}-worker"),
+            move |o| {
+                assert!(temporalize::temporal::register_activities(o, e, &queue) > 0);
+            },
+        ));
+    }
+    // a queue with nothing on it registers nothing
+    {
+        let mut o = WorkerOptions::new(wf_queue.as_str()).build();
+        assert_eq!(
+            temporalize::temporal::register_activities(&mut o, engine.clone(), &wf_queue),
+            0
+        );
+    }
+
+    // the client takes the workflow queue from the map
+    let t = TemporalizeClient::new(client.clone(), map.clone());
+    assert_eq!(t.workflow_queue_name(), Some(wf_queue.as_str()));
+    let ctx = json!({ "user": { "id": 1 } });
+    let run = |op, req, id: String| {
+        let t = t.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), t.run(op, req, Some(id)))
+                .await
+                .expect("the workflow finished")
+        }
+    };
+    let created = run(
+        Op::Create,
+        Request::new("Note", ctx.clone()).input(json!({ "text": "n" })),
+        format!("{prefix}-note"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created[0]["text"], "n");
+    let item = run(
+        Op::Create,
+        Request::new("OrderItem", ctx.clone()).input(json!({ "sku": "s" })),
+        format!("{prefix}-item"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(item[0]["sku"], "s");
+    let counted = run(
+        Op::Function,
+        Request::function("notes.add_two", ctx.clone()).input(json!({ "text": "f" })),
+        format!("{prefix}-fn"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(counted, json!(3));
+
+    // each activity ran on its own queue, scheduled by a workflow on `wf`
+    for (id, queue, activity) in [
+        (format!("{prefix}-note"), &note_queue, "note.create"),
+        (format!("{prefix}-item"), &item_queue, "order-item.create"),
+        (format!("{prefix}-fn"), &fn_queue, "notes.add_two"),
+    ] {
+        let seen: Vec<Origin> = origins
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| o.workflow_id.as_deref() == Some(id.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(seen.len(), 1, "{id}: {seen:?}");
+        assert_eq!(seen[0].queue.as_deref(), Some(queue.as_str()), "{id}");
+        assert_eq!(seen[0].activity_type.as_deref(), Some(activity), "{id}");
+        // the history: the workflow's task queue, the activity's, and the
+        // worker that ran each
+        let history = client
+            .get_workflow_handle::<UntypedWorkflow>(id.as_str())
+            .fetch_history(WorkflowFetchHistoryOptions::default())
+            .into_events()
+            .await
+            .unwrap();
+        let mut wf_tq = None;
+        let mut act_tq = None;
+        let mut act_identity = None;
+        let mut wf_identity = None;
+        for e in &history {
+            use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
+            match &e.attributes {
+                Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) => {
+                    wf_tq = a.task_queue.as_ref().map(|q| q.name.clone());
+                }
+                Some(Attributes::ActivityTaskScheduledEventAttributes(a)) => {
+                    act_tq = a.task_queue.as_ref().map(|q| q.name.clone());
+                }
+                Some(Attributes::ActivityTaskStartedEventAttributes(a)) => {
+                    act_identity = Some(a.identity.clone());
+                }
+                Some(Attributes::WorkflowTaskCompletedEventAttributes(a)) => {
+                    wf_identity = Some(a.identity.clone());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(wf_tq.as_deref(), Some(wf_queue.as_str()), "{id}");
+        assert_eq!(act_tq.as_deref(), Some(queue.as_str()), "{id}");
+        assert_eq!(act_identity, Some(format!("{queue}-worker")), "{id}");
+        assert_eq!(wf_identity, Some(format!("{prefix}-wf-worker")), "{id}");
+    }
+
+    // without a workflow queue the client keeps the old behaviour (each
+    // workflow on its activity's queue)
+    let legacy = TemporalizeClient::new(client.clone(), {
+        let mut m = map.clone();
+        m.workflow_queue = None;
+        m
+    });
+    assert_eq!(legacy.workflow_queue_name(), None);
+
+    for (stop, task) in workers {
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
+    }
 }

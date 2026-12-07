@@ -111,6 +111,31 @@ like an unknown function); `Options::after` hooks see every call and how it
 ended, after its transaction (an audit trail). See
 [docs/specifications.md](docs/specifications.md) §9.5 and §10.1.
 
+## A workflow queue apart from the activities
+
+By default each generic workflow runs on its model's (or function's) queue,
+with its activity. With `Options::workflow_queue`, every workflow runs on
+that one queue and schedules its activity on the model's or function's
+queue (the client puts it in the request's `activityQueue`):
+
+```rust
+let engine = Temporalize::new(registry, pool, Options::default()
+    .queue_prefix("app")                 // app.postgres.Task, app.functions
+    .workflow_queue("app.workflows"));
+// the workflow worker: workflows only (it polls workflow tasks only)
+let mut wf = WorkerOptions::new("app.workflows").build();
+temporal::register_workflows(&mut wf)?;
+// each activity queue's worker: activities only
+let mut tasks = WorkerOptions::new("app.postgres.Task").build();
+temporal::register_activities(&mut tasks, engine.clone(), "app.postgres.Task");
+// starts on app.workflows; the activity runs on app.postgres.Task
+TemporalizeClient::new(client, engine.queue_map().clone()).run(Op::Count, req, None).await?;
+```
+
+A deployment can then run the workflow worker and any subset of the
+activity workers in each process. See
+[docs/specifications.md](docs/specifications.md) §12.4 and §13.
+
 ## Differences from TS temporalize
 
 - **Activity names.** Like TS temporalize, each model gets its own per-model

@@ -154,6 +154,7 @@ pub struct Request {
     pub mutation: Option<ormize::write::MutationArgs>,  // mutate (wire: §4.4)
     pub csv: Option<CsvUpload>,              // csv (wire: §4.3)
     pub activity_options: Option<ActivityConfig>,  // "activityOptions": the generic workflow's (§13.2)
+    pub activity_queue: Option<String>,      // "activityQueue": the generic workflow's activity queue (§13.2)
 }
 ```
 
@@ -162,7 +163,8 @@ pub struct Request {
   `None` (and `all` when `false`).
 - Builders: `Request::new(model, context)`, then `where_`, `input`,
   `order_by`, `limit(u64)`, `offset(u64)`, `all()`, `id`, `method(name,
-  args)`, `mutation(args)`, `csv(upload)`, `activity_options(config)`.
+  args)`, `mutation(args)`, `csv(upload)`, `activity_options(config)`,
+  `activity_queue(queue)`; `Request::function(name, context)`.
 - `limit` and `offset` are `Value`s so that a bad value from a caller reaches
   the pagination guard (§6.2) instead of failing deserialization.
 
@@ -858,12 +860,14 @@ pub struct QueueMap {
     pub by_queue: BTreeMap<String, Vec<String>>,  // "byQueue": queue → models, registry order
     pub by_function: BTreeMap<String, String>,    // "byFunction": function → queue (omitted when empty)
     pub functions_by_queue: BTreeMap<String, Vec<String>>, // "functionsByQueue": sorted
+    pub workflow_queue: Option<String>,           // "workflowQueue" (omitted when none, §12.4)
 }
 impl QueueMap {
     pub fn queue_for(&self, model: &str) -> Option<&str>;  // exact name
     pub fn queue_for_function(&self, function: &str) -> Option<&str>;
     pub fn functions_on(&self, queue: &str) -> &[String];
-    pub fn queues(&self) -> Vec<String>;                    // models' and functions', sorted
+    pub fn queues(&self) -> Vec<String>;                    // models' and functions', sorted (activity queues)
+    pub fn workflow_queue_for<'a>(&'a self, activity_queue: &'a str) -> &'a str;  // §12.4
     pub fn activity_names_for_queue(&self, queue: &str) -> Vec<String>;  // per-model, then functions
     pub fn all_activity_names(&self) -> Vec<String>;
 }
@@ -878,6 +882,26 @@ without the function fields (from an older version) reads as having none.
 through `queues` overrides. `Temporalize::new` builds the map once from the
 pool's backend. The map is plain JSON, so a client process needs no
 registry and no database. `queue_for` is an exact, case-sensitive lookup.
+
+### 12.4 The workflow queue
+
+`Options::workflow_queue` (`Options::workflow_queue(queue)`, default none)
+names one task queue for every generic workflow and `functionWorkflow`
+(§13.2), apart from their activities; `build_queue_map` copies it into
+`QueueMap::workflow_queue`. With it:
+
+- `TemporalizeClient` (§13.5) starts each workflow on the workflow queue and
+  sets `Request::activity_queue` to the model's (or function's) queue from
+  the map; the workflow schedules its activity there;
+- the workflow queue's worker registers the workflows only
+  (`register_workflows`, §13.3) and polls workflow tasks only; each model
+  or function queue's worker registers its activities only
+  (`register_activities`) and polls activity tasks only. A deployment runs
+  any split of these workers over its processes.
+
+Without it (the default, as before), each workflow starts on its
+activity's queue and schedules the activity there. `workflow_queue_for(q)`
+is the workflow queue, else `q`. A map without the field reads as none.
 
 ---
 
@@ -915,10 +939,13 @@ One workflow per operation, named `Op::workflow()`: `createWorkflow`,
 `updateWorkflow`, `destroyWorkflow`, `selectWorkflow`,
 `classMethodWorkflow`, `instanceMethodWorkflow`, `mutateWorkflow`,
 `csvWorkflow` (types `CreateWorkflow`, …, `CsvWorkflow`). Each takes a
-`Request` as input, executes its one activity with the request unchanged
-on the workflow's own task queue, and returns the activity's `Value`.
-`functionWorkflow` (`FunctionWorkflow`) runs the activity of the function
-named in `Request::method` (missing: a non-retryable `UnknownMethod`).
+`Request` as input, executes its one activity and returns the activity's
+`Value`. The activity runs on `Request::activity_queue` when the request
+names one (the model's or function's queue, §12.4), else on the workflow's
+own task queue; the request is handed on unchanged except that
+`activity_queue` is taken out. `functionWorkflow` (`FunctionWorkflow`)
+runs the activity of the function named in `Request::method` (missing: a
+non-retryable `UnknownMethod`), routed the same way.
 
 The activity options are `temporal::activity_options(req.activity_options)`
 (TS `activityOptions`, default `DEFAULT_ACTIVITY_OPTIONS`): without
@@ -935,15 +962,24 @@ the workflow with a non-retryable `TemporalizeValidation`
 ```rust
 pub fn register(opts: &mut WorkerOptions, engine: Arc<Temporalize>, queue: &str,
                 activities_only: bool) -> Result<(), WorkflowRegistrationError>;
+pub fn register_activities(opts: &mut WorkerOptions, engine: Arc<Temporalize>,
+                           queue: &str) -> usize;
+pub fn register_workflows(opts: &mut WorkerOptions) -> Result<(), WorkflowRegistrationError>;
 ```
 
-Registers `TemporalizeActivities::new(engine, queue)` (the queue's
-per-model activities and functions) and, unless `activities_only`, all
-thirteen generic workflows. The caller builds the
+`register_activities` registers `TemporalizeActivities::new(engine, queue)`
+(the queue's per-model activities and functions) and returns how many
+there are; with none it registers nothing. `register_workflows` registers
+all thirteen generic workflows and nothing else. `register` is
+`register_activities`, then, unless `activities_only`, `register_workflows`.
+The SDK derives a worker's task types from its registrations: a worker with
+only workflows polls only workflow tasks, one with only activities only
+activity tasks (and a worker with neither cannot be built). The caller builds the
 `WorkerOptions` for `queue`, may register its own workflows on it, and runs
 the worker. Workers are `!Send`: run each on a `spawn_blocking` thread
 driven by `Handle::block_on` (as `tests/temporal.rs` does). One worker per
-queue in `QueueMap::by_queue`.
+queue in `QueueMap::queues()`, plus, with a workflow queue (§12.4), one
+for it registering `register_workflows`.
 
 ### 13.4 `ModelProxy`
 
@@ -983,6 +1019,8 @@ impl ModelProxy {
 impl TemporalizeClient {
     pub fn new(client: temporalio_client::Client, queue_map: QueueMap) -> Self;
     pub fn workflow_id_prefix(self, prefix: impl Into<String>) -> Self;  // default "temporalize-"
+    pub fn workflow_queue(self, queue: impl Into<String>) -> Self;       // default: the map's
+    pub fn workflow_queue_name(&self) -> Option<&str>;
     pub fn queue_map(&self) -> &QueueMap;
     pub async fn run(&self, op: Op, req: Request, workflow_id: Option<String>)
         -> Result<Value, ClientError>;
@@ -992,8 +1030,11 @@ impl TemporalizeClient {
 `run` looks up `req.model` with `QueueMap::queue_for` (exact name; for
 `Op::Function`, `req.method` with `queue_for_function`, the id naming the
 function in place of the model), checks
-`req.activity_options` (§4.4a), starts the operation's generic workflow on
-that queue with id `workflow_id` or `<prefix><model>-<op>-<uuid v4>`, waits
+`req.activity_options` (§4.4a), and starts the operation's generic
+workflow: with a workflow queue (the client's, else
+`QueueMap::workflow_queue`, §12.4) on it, with `req.activity_queue` set to
+the queue looked up; without one on the looked-up queue itself, with
+`req.activity_queue` cleared. The id is `workflow_id` or `<prefix><model>-<op>-<uuid v4>`, waits
 for its result, and maps errors as §11.4. A stable `workflow_id` lets a
 retried call deduplicate. The request's `activity_options` set the
 workflow's activity timeouts and retries (§13.2).
@@ -1004,7 +1045,7 @@ workflow's activity timeouts and retries (§13.2).
 | --- | --- |
 | Activity input | `Request` JSON (§4.1) |
 | Activity output | `Value`: rows, `{ total, rows }`, a number, `null` or a method result (§3) |
-| Generic workflow input | `Request` JSON, with `activityOptions` (§4.4a) |
+| Generic workflow input | `Request` JSON, with `activityOptions` (§4.4a) and `activityQueue` (§12.4) |
 | Generic workflow output | the activity's output |
 | Failure | `ApplicationFailure`, `type` = `ErrorType` wire name, non-retryable; or untyped and retryable (§11.3) |
 

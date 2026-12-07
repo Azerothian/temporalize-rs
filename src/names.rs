@@ -294,6 +294,15 @@ pub struct Request {
     /// Activities ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_options: Option<ActivityConfig>,
+    /// The task queue the generic workflow schedules its activity on (the
+    /// model's or the function's queue, when the workflow runs on a
+    /// workflow queue of its own); absent: the workflow's own queue.
+    /// [`crate::temporal::TemporalizeClient`] fills it in from the
+    /// [`crate::QueueMap`] when it starts workflows on a workflow queue.
+    /// Activities ignore it (the workflow takes it out of the request it
+    /// hands on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_queue: Option<String>,
 }
 
 /// A CSV upload's writes: one operation, the planned rows (1-based row
@@ -640,6 +649,12 @@ impl Request {
     /// The generic workflow's activity options (timeouts, retries).
     pub fn activity_options(mut self, options: ActivityConfig) -> Self {
         self.activity_options = Some(options);
+        self
+    }
+
+    /// The generic workflow's activity queue (see [`Request::activity_queue`]).
+    pub fn activity_queue(mut self, queue: impl Into<String>) -> Self {
+        self.activity_queue = Some(queue.into());
         self
     }
 }

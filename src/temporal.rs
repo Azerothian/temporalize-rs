@@ -8,13 +8,21 @@
 //!   returns JSON. A caller error is a non-retryable `ApplicationFailure`
 //!   whose type is the [`ErrorType`] name; a database error is retryable.
 //! - **Workflows** `<op>Workflow` (TS names: `createWorkflow`,
-//!   `findAllWorkflow`, ..., plus `mutateWorkflow` and `csvWorkflow`) run
-//!   the model's activity on the model's queue, with the request's
-//!   `activityOptions` (default: a 60 s start-to-close timeout).
+//!   `findAllWorkflow`, ..., plus `mutateWorkflow`, `csvWorkflow` and
+//!   `functionWorkflow`) run the model's (or function's) activity, with the
+//!   request's `activityOptions` (default: a 60 s start-to-close timeout),
+//!   on the request's `activityQueue`, else on the workflow's own queue.
+//!   With a workflow queue ([`crate::Options::workflow_queue`]) the client
+//!   starts every workflow there and names the model's or function's queue
+//!   in `activityQueue`: workflows and activities are polled apart.
 //!   Write your own workflows for real orchestration, calling activities
 //!   through [`ModelProxy`] or by name (`<model-service>.<op>`).
-//! - [`register`] puts both on a worker for one model queue;
-//!   [`TemporalizeClient`] runs an operation's workflow on the model's queue.
+//! - [`register`] puts both on a worker for one queue;
+//!   [`register_workflows`] only the workflows (a workflow queue's worker),
+//!   [`register_activities`] only a queue's activities. A worker polls only
+//!   the task types it has registrations for.
+//! - [`TemporalizeClient`] runs an operation's workflow on the workflow
+//!   queue, else on the model's (or function's) queue.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -300,8 +308,20 @@ impl ActivityImplementer for TemporalizeActivities {
     }
 }
 
-/// One generic workflow per operation: run the model's activity on the
-/// workflow's own queue, return its result.
+/// The options and request a generic workflow runs its activity with: the
+/// request's `activityOptions`, on its `activityQueue` (taken out of the
+/// request the activity gets), else on the workflow's own queue.
+fn routed(mut req: Request) -> Result<(ActivityOptions, Request), Failure> {
+    let mut options = activity_options(req.activity_options.as_ref())?;
+    if let Some(queue) = req.activity_queue.take().filter(|q| !q.is_empty()) {
+        options.task_queue = Some(queue);
+    }
+    Ok((options, req))
+}
+
+/// One generic workflow per operation: run the model's activity (on the
+/// request's `activityQueue`, else the workflow's own queue), return its
+/// result.
 macro_rules! generic_workflow {
     ($ty:ident, $name:literal, $op:expr) => {
         #[doc = concat!("`", $name, "`: runs the model's `", stringify!($op), "` activity once.")]
@@ -327,8 +347,7 @@ macro_rules! generic_workflow {
                     ))
                     .into());
                 }
-                let options = activity_options(req.activity_options.as_ref())
-                    .map_err(|f| application_failure(&f))?;
+                let (options, req) = routed(req).map_err(|f| application_failure(&f))?;
                 let activity = ModelActivity::new(&req.model, $op);
                 let out = ctx.execute_activity(activity, req, options).await?;
                 Ok(out)
@@ -350,7 +369,8 @@ generic_workflow!(MutateWorkflow, "mutateWorkflow", Op::Mutate);
 generic_workflow!(CsvWorkflow, "csvWorkflow", Op::Csv);
 
 /// `functionWorkflow`: runs the function named in [`Request::method`] once
-/// (its activity, on the workflow's own queue).
+/// (its activity, on the request's `activityQueue`, else the workflow's own
+/// queue).
 #[workflow]
 pub struct FunctionWorkflow {
     req: Request,
@@ -373,14 +393,32 @@ impl FunctionWorkflow {
             ))
             .into());
         };
-        let options =
-            activity_options(req.activity_options.as_ref()).map_err(|f| application_failure(&f))?;
+        let (options, req) = routed(req).map_err(|f| application_failure(&f))?;
         let out = ctx
             .execute_activity(ModelActivity(name), req, options)
             .await?;
         Ok(out)
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workflow_routes_its_activity_to_the_requests_queue() {
+        let req = Request::new("Note", serde_json::json!({}));
+        let (o, out) = routed(req.clone()).unwrap();
+        assert_eq!(o.task_queue, None);
+        assert_eq!(out, req);
+        let (o, out) = routed(req.clone().activity_queue("app.Note")).unwrap();
+        assert_eq!(o.task_queue.as_deref(), Some("app.Note"));
+        // the activity's request no longer names it
+        assert_eq!(out, req);
+        let (o, _) = routed(req.activity_queue("")).unwrap();
+        assert_eq!(o.task_queue, None);
+    }
+}
+
 generic_workflow!(
     InstanceMethodWorkflow,
     "instanceMethodWorkflow",
@@ -552,32 +590,64 @@ pub fn register(
     queue: &str,
     activities_only: bool,
 ) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
-    opts.register_activities(TemporalizeActivities::new(engine, queue));
+    register_activities(opts, engine, queue);
     if !activities_only {
-        opts.register_workflow::<CreateWorkflow>()?;
-        opts.register_workflow::<FindAllWorkflow>()?;
-        opts.register_workflow::<FindOneWorkflow>()?;
-        opts.register_workflow::<FindByPkWorkflow>()?;
-        opts.register_workflow::<CountWorkflow>()?;
-        opts.register_workflow::<UpdateWorkflow>()?;
-        opts.register_workflow::<DestroyWorkflow>()?;
-        opts.register_workflow::<SelectWorkflow>()?;
-        opts.register_workflow::<ClassMethodWorkflow>()?;
-        opts.register_workflow::<InstanceMethodWorkflow>()?;
-        opts.register_workflow::<MutateWorkflow>()?;
-        opts.register_workflow::<CsvWorkflow>()?;
-        opts.register_workflow::<FunctionWorkflow>()?;
+        register_workflows(opts)?;
     }
     Ok(())
 }
 
-/// Runs operations as workflows on each model's queue. Built from a
-/// [`QueueMap`], so a client process needs no registry and no database.
+/// Register the activities hosted on `queue` (its models' per-model
+/// activities and its functions) on a worker polling `queue`; returns how
+/// many. With none, nothing is registered (a worker with no activities does
+/// not poll for activity tasks).
+pub fn register_activities(
+    opts: &mut WorkerOptions,
+    engine: Arc<Temporalize>,
+    queue: &str,
+) -> usize {
+    let activities = TemporalizeActivities::new(engine, queue);
+    let n = activities.dispatch.len();
+    if n > 0 {
+        opts.register_activities(activities);
+    }
+    n
+}
+
+/// Register the generic workflows (and `functionWorkflow`) alone: for the
+/// worker of a workflow queue ([`crate::Options::workflow_queue`]), which
+/// polls workflow tasks only, while each activity runs on its model's or
+/// function's queue.
+pub fn register_workflows(
+    opts: &mut WorkerOptions,
+) -> Result<(), temporalio_sdk::WorkflowRegistrationError> {
+    opts.register_workflow::<CreateWorkflow>()?;
+    opts.register_workflow::<FindAllWorkflow>()?;
+    opts.register_workflow::<FindOneWorkflow>()?;
+    opts.register_workflow::<FindByPkWorkflow>()?;
+    opts.register_workflow::<CountWorkflow>()?;
+    opts.register_workflow::<UpdateWorkflow>()?;
+    opts.register_workflow::<DestroyWorkflow>()?;
+    opts.register_workflow::<SelectWorkflow>()?;
+    opts.register_workflow::<ClassMethodWorkflow>()?;
+    opts.register_workflow::<InstanceMethodWorkflow>()?;
+    opts.register_workflow::<MutateWorkflow>()?;
+    opts.register_workflow::<CsvWorkflow>()?;
+    opts.register_workflow::<FunctionWorkflow>()?;
+    Ok(())
+}
+
+/// Runs operations as workflows: on the workflow queue (the map's
+/// [`QueueMap::workflow_queue`], or [`TemporalizeClient::workflow_queue`]),
+/// with each activity on its model's or function's queue; without one, on
+/// the model's (or function's) queue itself. Built from a [`QueueMap`], so a
+/// client process needs no registry and no database.
 #[derive(Clone)]
 pub struct TemporalizeClient {
     client: Client,
     queue_map: QueueMap,
     id_prefix: String,
+    workflow_queue: Option<String>,
 }
 
 /// A failed client call. `kind` is set when the activity (or a request
@@ -640,9 +710,23 @@ impl TemporalizeClient {
     pub fn new(client: Client, queue_map: QueueMap) -> Self {
         TemporalizeClient {
             client,
+            workflow_queue: queue_map.workflow_queue.clone(),
             queue_map,
             id_prefix: "temporalize-".into(),
         }
+    }
+
+    /// Start every workflow on `queue` (its workers register
+    /// [`register_workflows`]); each workflow runs its activity on the
+    /// model's or function's queue. Overrides the map's workflow queue.
+    pub fn workflow_queue(mut self, queue: impl Into<String>) -> Self {
+        self.workflow_queue = Some(queue.into());
+        self
+    }
+
+    /// The queue workflows start on (`None`: each on its activity's queue).
+    pub fn workflow_queue_name(&self) -> Option<&str> {
+        self.workflow_queue.as_deref()
     }
 
     /// Prepended to generated workflow ids (default `temporalize-`).
@@ -659,10 +743,12 @@ impl TemporalizeClient {
     /// retried call deduplicate (a create's activity is at-least-once).
     /// `req.activity_options` sets the workflow's activity timeouts and
     /// retries (checked here first: a bad duration is a `Validation` error).
+    /// With a workflow queue, `req.activity_queue` is set to the model's (or
+    /// function's) queue from the map.
     pub async fn run(
         &self,
         op: Op,
-        req: Request,
+        mut req: Request,
         workflow_id: Option<String>,
     ) -> Result<Value, ClientError> {
         let queue = if op == Op::Function {
@@ -688,6 +774,16 @@ impl TemporalizeClient {
                 message: f.message,
             })?;
         }
+        let queue = match &self.workflow_queue {
+            Some(wf) => {
+                req.activity_queue = Some(queue);
+                wf.clone()
+            }
+            None => {
+                req.activity_queue = None;
+                queue
+            }
+        };
         let id = workflow_id.unwrap_or_else(|| {
             format!(
                 "{}{}-{}-{}",
