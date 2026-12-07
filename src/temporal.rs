@@ -32,7 +32,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use temporalio_client::errors::WorkflowGetResultError;
-use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_client::{
+    Client, WorkflowGetResultOptions, WorkflowStartOptions, WorkflowTerminateOptions,
+};
 use temporalio_common::error::{ApplicationFailure, IncomingError};
 use temporalio_common::protos::temporal::api::common::v1::Payload;
 use temporalio_common::{ActivityCloseTimeouts, ActivityDefinition, RetryPolicy};
@@ -288,6 +290,7 @@ impl TemporalizeActivities {
             workflow_type: info.workflow_type.clone(),
             activity_type: Some(info.activity_type.clone()),
             headers: decode_headers(ctx.headers()),
+            deadline: info.deadline,
         };
 
         self.engine
@@ -319,6 +322,73 @@ fn routed(mut req: Request) -> Result<(ActivityOptions, Request), Failure> {
     Ok((options, req))
 }
 
+/// What a generic workflow keeps of its execution timeout for itself: the
+/// time to record its activity's result and complete before it times out.
+pub const WORKFLOW_MARGIN: Duration = Duration::from_secs(2);
+
+/// The least time an activity is scheduled with when the workflow has an
+/// execution timeout; with less left, the workflow fails at once with
+/// [`Failure::out_of_time`].
+pub const MIN_ACTIVITY_TIME: Duration = Duration::from_secs(1);
+
+/// What is left of a workflow's execution timeout (`timeout` from `start`)
+/// at `now`, less [`WORKFLOW_MARGIN`]; `None` without a timeout.
+pub fn time_left(
+    start: Option<std::time::SystemTime>,
+    timeout: Option<Duration>,
+    now: Option<std::time::SystemTime>,
+) -> Option<Duration> {
+    let (start, timeout) = (start?, timeout?);
+    let now = now.unwrap_or(start);
+    let left = (start + timeout).duration_since(now).unwrap_or_default();
+    Some(left.saturating_sub(WORKFLOW_MARGIN))
+}
+
+/// `options` bounded by `left`: the activity must be picked up
+/// (schedule-to-start) and finish (schedule-to-close, start-to-close)
+/// within it, so it can never run after the workflow has timed out (and
+/// with [`Origin::deadline`] it never commits after its own timeout).
+pub fn bounded(mut options: ActivityOptions, left: Duration) -> ActivityOptions {
+    let cap = |d: Duration| d.min(left);
+    options.close_timeouts = match options.close_timeouts {
+        ActivityCloseTimeouts::ScheduleToClose(s) => ActivityCloseTimeouts::ScheduleToClose(cap(s)),
+        ActivityCloseTimeouts::StartToClose(s) => ActivityCloseTimeouts::ScheduleAndStartToClose {
+            schedule_to_close: left,
+            start_to_close: cap(s),
+        },
+        ActivityCloseTimeouts::ScheduleAndStartToClose {
+            schedule_to_close,
+            start_to_close,
+        } => ActivityCloseTimeouts::ScheduleAndStartToClose {
+            schedule_to_close: cap(schedule_to_close),
+            start_to_close: cap(start_to_close),
+        },
+        // a kind added later: bounded as a whole
+        _ => ActivityCloseTimeouts::ScheduleToClose(left),
+    };
+    options.schedule_to_start_timeout = Some(options.schedule_to_start_timeout.map_or(left, cap));
+    options
+}
+
+/// [`routed`], bounded by what is left of the workflow's execution timeout
+/// (when it has one; [`TemporalizeClient::call_timeout`] sets it).
+fn routed_in<W>(
+    ctx: &WorkflowContext<W>,
+    req: Request,
+) -> Result<(ActivityOptions, Request), Failure> {
+    let (options, req) = routed(req)?;
+    let info = ctx.info();
+    match time_left(
+        info.start_time(),
+        info.execution_timeout(),
+        ctx.workflow_time(),
+    ) {
+        None => Ok((options, req)),
+        Some(left) if left < MIN_ACTIVITY_TIME => Err(Failure::out_of_time()),
+        Some(left) => Ok((bounded(options, left), req)),
+    }
+}
+
 /// One generic workflow per operation: run the model's activity (on the
 /// request's `activityQueue`, else the workflow's own queue), return its
 /// result.
@@ -347,7 +417,7 @@ macro_rules! generic_workflow {
                     ))
                     .into());
                 }
-                let (options, req) = routed(req).map_err(|f| application_failure(&f))?;
+                let (options, req) = routed_in(ctx, req).map_err(|f| application_failure(&f))?;
                 let activity = ModelActivity::new(&req.model, $op);
                 let out = ctx.execute_activity(activity, req, options).await?;
                 Ok(out)
@@ -393,7 +463,7 @@ impl FunctionWorkflow {
             ))
             .into());
         };
-        let (options, req) = routed(req).map_err(|f| application_failure(&f))?;
+        let (options, req) = routed_in(ctx, req).map_err(|f| application_failure(&f))?;
         let out = ctx
             .execute_activity(ModelActivity(name), req, options)
             .await?;
@@ -403,6 +473,63 @@ impl FunctionWorkflow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bounded_workflow_bounds_its_activity_by_the_time_left() {
+        use std::time::UNIX_EPOCH;
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let s = Duration::from_secs;
+        // no execution timeout: unbounded
+        assert_eq!(time_left(Some(t0), None, Some(t0)), None);
+        // 30 s, 10 s in: 20 s left, less the workflow's margin
+        assert_eq!(
+            time_left(Some(t0), Some(s(30)), Some(t0 + s(10))),
+            Some(s(20) - WORKFLOW_MARGIN)
+        );
+        // past it: nothing left
+        assert_eq!(
+            time_left(Some(t0), Some(s(30)), Some(t0 + s(40))),
+            Some(Duration::ZERO)
+        );
+        let o = bounded(activity_options(None).unwrap(), s(20));
+        assert_eq!(
+            o.close_timeouts,
+            ActivityCloseTimeouts::ScheduleAndStartToClose {
+                schedule_to_close: s(20),
+                start_to_close: s(20),
+            }
+        );
+        assert_eq!(o.schedule_to_start_timeout, Some(s(20)));
+        // shorter timeouts are kept
+        let mut short = ActivityOptions::start_to_close_timeout(s(5));
+        short.schedule_to_start_timeout = Some(s(3));
+        let o = bounded(short, s(20));
+        assert_eq!(
+            o.close_timeouts,
+            ActivityCloseTimeouts::ScheduleAndStartToClose {
+                schedule_to_close: s(20),
+                start_to_close: s(5),
+            }
+        );
+        assert_eq!(o.schedule_to_start_timeout, Some(s(3)));
+    }
+
+    #[test]
+    fn a_call_commits_only_well_before_its_deadline() {
+        use crate::engine::{may_commit, COMMIT_MARGIN};
+        let now = std::time::SystemTime::now();
+        assert!(may_commit(None, now));
+        assert!(may_commit(Some(now + COMMIT_MARGIN), now));
+        assert!(!may_commit(Some(now + COMMIT_MARGIN / 2), now));
+        assert!(!may_commit(Some(now), now));
+        assert!(Failure::out_of_time().kind == Some(ErrorType::Unavailable));
+        assert!(!Failure::out_of_time().refused());
+        assert!(Failure::caller(ErrorType::Forbidden, "no").refused());
+        assert_eq!(
+            ErrorType::from_name("TemporalizeUnavailable"),
+            Some(ErrorType::Unavailable)
+        );
+    }
 
     #[test]
     fn a_workflow_routes_its_activity_to_the_requests_queue() {
@@ -648,6 +775,7 @@ pub struct TemporalizeClient {
     queue_map: QueueMap,
     id_prefix: String,
     workflow_queue: Option<String>,
+    call_timeout: Option<Duration>,
 }
 
 /// A failed client call. `kind` is set when the activity (or a request
@@ -674,24 +802,52 @@ impl ClientError {
     /// innermost failure's message.
     pub fn from_failure(e: &IncomingError) -> Self {
         let mut kind = None;
+        let mut timed_out = false;
         let mut message = e.failure().message.clone();
         let mut next = Some(e);
         while let Some(f) = next {
-            if let IncomingError::Application(a) = f {
-                if let Some(k) = a.type_name().and_then(ErrorType::from_name) {
-                    kind = Some(k);
+            match f {
+                IncomingError::Application(a) => {
+                    if let Some(k) = a.type_name().and_then(ErrorType::from_name) {
+                        kind = Some(k);
+                    }
                 }
+                IncomingError::Timeout(_) => timed_out = true,
+                _ => {}
             }
             message = f.failure().message.clone();
             next = f.cause();
         }
+        if kind.is_none() && timed_out {
+            // an activity no worker picked up (schedule-to-start) or that
+            // ran past its timeout: its commit was refused at the deadline
+            return ClientError::out_of_time();
+        }
         ClientError { kind, message }
+    }
+
+    /// The call ran out of time ([`ErrorType::Unavailable`],
+    /// [`crate::OUT_OF_TIME`]).
+    pub fn out_of_time() -> Self {
+        ClientError {
+            kind: Some(ErrorType::Unavailable),
+            message: crate::OUT_OF_TIME.to_string(),
+        }
+    }
+
+    /// Whether the caller was refused (not trusted, not permitted, unknown,
+    /// invalid), as opposed to the call failing or running out of time.
+    pub fn refused(&self) -> bool {
+        matches!(self.kind, Some(k) if k != ErrorType::Unavailable)
     }
 }
 
 fn get_result_error(e: WorkflowGetResultError) -> ClientError {
     match &e {
         WorkflowGetResultError::Failed(f) => ClientError::from_failure(f),
+        // the execution timeout: no worker ran it in time; the server has
+        // closed it, so it never runs later
+        WorkflowGetResultError::TimedOut => ClientError::out_of_time(),
         _ => ClientError {
             kind: None,
             message: e.to_string(),
@@ -713,7 +869,21 @@ impl TemporalizeClient {
             workflow_queue: queue_map.workflow_queue.clone(),
             queue_map,
             id_prefix: "temporalize-".into(),
+            call_timeout: None,
         }
+    }
+
+    /// Bound every call to `timeout` (none by default): the workflow's
+    /// execution timeout, and its activity is scheduled to start and to
+    /// close within what is left of it (less [`WORKFLOW_MARGIN`]). A call
+    /// no worker finishes in time fails with [`ClientError::out_of_time`]
+    /// ([`ErrorType::Unavailable`]) and never runs afterwards: the server
+    /// closes the workflow (an activity task it still holds is dropped),
+    /// and an activity that would commit past its own timeout rolls back
+    /// ([`crate::Origin::deadline`]).
+    pub fn call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = Some(timeout);
+        self
     }
 
     /// Start every workflow on `queue` (its workers register
@@ -797,7 +967,10 @@ impl TemporalizeClient {
                 uuid::Uuid::new_v4()
             )
         });
-        let opts = WorkflowStartOptions::new(queue.as_str(), id.as_str()).build();
+        let opts = WorkflowStartOptions::new(queue.as_str(), id.as_str())
+            .maybe_execution_timeout(self.call_timeout)
+            .build();
+        let bounded = self.call_timeout.is_some();
         macro_rules! go {
             ($wf:ident) => {{
                 let handle = self
@@ -805,10 +978,16 @@ impl TemporalizeClient {
                     .start_workflow($wf::run, req, opts)
                     .await
                     .map_err(start_error)?;
-                handle
-                    .get_result(WorkflowGetResultOptions::default())
-                    .await
-                    .map_err(get_result_error)
+                match handle.get_result(WorkflowGetResultOptions::default()).await {
+                    Ok(v) => Ok(v),
+                    Err(e) if bounded && !e.is_workflow_outcome() => {
+                        // lost track of it (not its outcome): end it, so it
+                        // does not run after the caller has given up
+                        let _ = handle.terminate(WorkflowTerminateOptions::default()).await;
+                        Err(get_result_error(e))
+                    }
+                    Err(e) => Err(get_result_error(e)),
+                }
             }};
         }
         match op {

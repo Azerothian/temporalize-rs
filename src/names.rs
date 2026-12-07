@@ -159,10 +159,15 @@ pub enum ErrorType {
     NotFound,
     #[serde(rename = "TemporalizeUnscopedMutation")]
     UnscopedMutation,
+    /// The call ran out of time: no worker took it before its deadline, or
+    /// it would have committed after it (and rolled back instead). Nothing
+    /// was written; the caller may try again. Not a refusal.
+    #[serde(rename = "TemporalizeUnavailable")]
+    Unavailable,
 }
 
 impl ErrorType {
-    pub const ALL: [ErrorType; 7] = [
+    pub const ALL: [ErrorType; 8] = [
         ErrorType::ContextMissing,
         ErrorType::UnknownModel,
         ErrorType::UnknownMethod,
@@ -170,6 +175,7 @@ impl ErrorType {
         ErrorType::Validation,
         ErrorType::NotFound,
         ErrorType::UnscopedMutation,
+        ErrorType::Unavailable,
     ];
 
     /// The type named `name` (an `ApplicationFailure`'s type), if any.
@@ -186,9 +192,15 @@ impl ErrorType {
             ErrorType::Validation => "TemporalizeValidation",
             ErrorType::NotFound => "TemporalizeNotFound",
             ErrorType::UnscopedMutation => "TemporalizeUnscopedMutation",
+            ErrorType::Unavailable => "TemporalizeUnavailable",
         }
     }
 }
+
+/// What a caller is told when its call ran out of time
+/// ([`ErrorType::Unavailable`]).
+pub const OUT_OF_TIME: &str =
+    "temporalize: no worker was available to finish the call in time; nothing was written, try again";
 
 /// Why an operation failed. A caller error (`kind` set) is permanent and
 /// must not be retried; anything else (a database error) may be.
@@ -213,6 +225,18 @@ impl Failure {
             kind: None,
             message: message.into(),
         }
+    }
+
+    /// The call ran out of time ([`ErrorType::Unavailable`]): nothing was
+    /// written.
+    pub fn out_of_time() -> Self {
+        Failure::caller(ErrorType::Unavailable, OUT_OF_TIME)
+    }
+
+    /// Whether the caller was refused (a caller error other than
+    /// [`ErrorType::Unavailable`], which is a failure to run in time).
+    pub fn refused(&self) -> bool {
+        matches!(self.kind, Some(k) if k != ErrorType::Unavailable)
     }
 
     pub fn retryable(&self) -> bool {

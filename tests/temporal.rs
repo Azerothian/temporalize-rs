@@ -817,3 +817,177 @@ async fn workflows_on_a_queue_of_their_own_and_activities_on_theirs() {
             .unwrap();
     }
 }
+
+/// A bounded call ([`TemporalizeClient::call_timeout`]) no worker takes in
+/// time fails with `Unavailable` within the timeout and never runs later,
+/// even when the workers start afterwards: with no worker on the function's
+/// queue (the activity's schedule-to-start), with no worker on the workflow
+/// queue either (the execution timeout), and a function that would commit
+/// after its activity timed out rolls back instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_no_worker_takes_in_time_fails_and_never_runs_later() {
+    let Some((address, namespace)) = env() else {
+        return;
+    };
+    let mut opts = ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1).sqlx_logging(false);
+    let db = Database::connect(opts).await.unwrap();
+    db.get_schema_builder()
+        .register(note::Entity)
+        .apply(&db)
+        .await
+        .unwrap();
+    let registry = Arc::new(
+        Models::new()
+            .model(describe::<note::Entity>("Note"))
+            .registry()
+            .unwrap(),
+    );
+    let prefix = format!("tzt-{}", unique());
+    let wf_queue = format!("{prefix}.wf");
+    let engine = Temporalize::new(
+        registry,
+        ormize::adapter::sea_orm::pool(db),
+        Options::default()
+            .queue_prefix(prefix.clone())
+            .workflow_queue(wf_queue.clone()),
+    )
+    .function(Function::write(
+        "notes.add",
+        handler(|cx, input| {
+            Box::pin(async move {
+                let out = cx
+                    .run(
+                        Op::Create,
+                        Request::new("Note", Value::Null).input(json!({ "text": input["text"] })),
+                    )
+                    .await?;
+                // past its deadline: the commit is refused
+                if let Some(ms) = input["sleepMs"].as_u64() {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Ok(out)
+            })
+        }),
+    ))
+    .unwrap();
+    let engine = Arc::new(engine);
+    let map = engine.queue_map().clone();
+    let fn_queue = map.queue_for_function("notes.add").unwrap().to_string();
+    let ctx = json!({ "user": { "id": 1 } });
+    let notes = |text: &str| {
+        let (engine, ctx, text) = (engine.clone(), ctx.clone(), text.to_string());
+        async move {
+            engine
+                .run(
+                    Op::Count,
+                    &Request::new("Note", ctx).where_(json!({ "text": { "eq": text } })),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let url = temporalio_client::Url::from_str(&format!("http://{address}")).unwrap();
+    let connection = Connection::connect(ConnectionOptions::new(url).build())
+        .await
+        .unwrap();
+    let client = Client::new(connection, ClientOptions::new(namespace).build()).unwrap();
+    let runtime = Arc::new(Runtime::from_current_tokio(Default::default()).unwrap());
+    let timeout = Duration::from_secs(8);
+    let t = TemporalizeClient::new(client.clone(), map.clone()).call_timeout(timeout);
+    let call = |text: &str, sleep_ms: Option<u64>, id: String| {
+        let t = t.clone();
+        let req = Request::function("notes.add", ctx.clone())
+            .input(json!({ "text": text, "sleepMs": sleep_ms }));
+        async move {
+            let started = std::time::Instant::now();
+            let out =
+                tokio::time::timeout(Duration::from_secs(30), t.run(Op::Function, req, Some(id)))
+                    .await
+                    .expect("the call ended");
+            (out, started.elapsed())
+        }
+    };
+    let status = |id: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get_workflow_handle::<UntypedWorkflow>(id.as_str())
+                .describe(Default::default())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // 1. nothing polls either queue: the execution timeout
+    let id1 = format!("{prefix}-none");
+    let (out, took) = call("none", None, id1.clone()).await;
+    assert_eq!(out.unwrap_err(), ClientError::out_of_time());
+    assert!(
+        took >= timeout && took < timeout + Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert_eq!(
+        status(id1).await,
+        temporalio_client::WorkflowExecutionStatus::TimedOut
+    );
+
+    // 2. the workflows are polled, the function's queue is not: the
+    // activity's schedule-to-start, inside the timeout
+    let (stop_wf, wf_task) = spawn_worker(
+        runtime.clone(),
+        client.clone(),
+        wf_queue.clone(),
+        format!("{prefix}-wf-worker"),
+        |o| temporalize::temporal::register_workflows(o).unwrap(),
+    );
+    let id2 = format!("{prefix}-no-fn");
+    let (out, took) = call("no-fn", None, id2.clone()).await;
+    let e = out.unwrap_err();
+    assert_eq!(e.kind, Some(ErrorType::Unavailable), "{e:?}");
+    assert_eq!(e, ClientError::out_of_time());
+    assert!(!e.refused());
+    assert!(took < timeout + Duration::from_secs(2), "{took:?}");
+    assert_ne!(
+        status(id2).await,
+        temporalio_client::WorkflowExecutionStatus::Running
+    );
+
+    // a worker on the function's queue now: neither call runs late
+    let e = engine.clone();
+    let q = fn_queue.clone();
+    let (stop_fn, fn_task) = spawn_worker(
+        runtime.clone(),
+        client.clone(),
+        fn_queue.clone(),
+        format!("{prefix}-fn-worker"),
+        move |o| {
+            assert!(temporalize::temporal::register_activities(o, e, &q) > 0);
+        },
+    );
+    // a bounded call that a worker takes still works
+    let (out, _) = call("ok", None, format!("{prefix}-ok")).await;
+    assert_eq!(out.unwrap()[0]["text"], "ok");
+    assert_eq!(notes("ok").await, json!(1));
+
+    // 3. a function that finishes after its activity timed out: the caller
+    // is told it ran out of time, and it rolled back
+    let (out, _) = call("late", Some(7_000), format!("{prefix}-late")).await;
+    assert_eq!(out.unwrap_err(), ClientError::out_of_time());
+
+    // well past every deadline, with every worker up: nothing was written
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    for text in ["none", "no-fn", "late"] {
+        assert_eq!(notes(text).await, json!(0), "{text} never ran");
+    }
+
+    for (stop, task) in [(stop_wf, wf_task), (stop_fn, fn_task)] {
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
+    }
+}

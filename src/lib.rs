@@ -41,11 +41,11 @@ pub mod queue;
 #[cfg(feature = "temporal")]
 pub mod temporal;
 
-pub use engine::Temporalize;
+pub use engine::{Temporalize, COMMIT_MARGIN};
 pub use function::{handler, Function, FunctionCx, FunctionFuture, FunctionHandler};
 pub use names::{
     model_service_name, ActivityConfig, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request,
-    RetryConfig, SortEntry, WireDuration,
+    RetryConfig, SortEntry, WireDuration, OUT_OF_TIME,
 };
 pub use queue::{
     build_queue_map, list_models, resolve_queue_name, AfterFn, AuthorizeFunction, Completion,

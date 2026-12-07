@@ -50,6 +50,47 @@ impl Call<'_> {
     }
 }
 
+/// How close to its [`Origin::deadline`] a call may still commit. Later,
+/// it rolls back with [`Failure::out_of_time`]: the time left is for the
+/// commit, the after-call hooks and the result's way back to the server
+/// before the activity times out there.
+pub const COMMIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a call due by `deadline` may still commit now.
+pub fn may_commit(deadline: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    match deadline {
+        Some(d) => now + COMMIT_MARGIN <= d,
+        None => true,
+    }
+}
+
+/// Commit `t` when the call succeeded and its deadline allows it, else roll
+/// it back (a late call fails with [`Failure::out_of_time`]).
+async fn finish(
+    t: Arc<dyn Transaction>,
+    out: Result<Value, Failure>,
+    deadline: Option<std::time::SystemTime>,
+) -> Result<Value, Failure> {
+    match out {
+        Ok(_) if !may_commit(deadline, std::time::SystemTime::now()) => {
+            t.rollback().await.ok();
+            tracing::warn!(
+                ?deadline,
+                "temporalize: rolled back a call that finished too close to its deadline"
+            );
+            Err(Failure::out_of_time())
+        }
+        Ok(v) => {
+            t.commit().await.map_err(orm)?;
+            Ok(v)
+        }
+        Err(e) => {
+            t.rollback().await.ok();
+            Err(e)
+        }
+    }
+}
+
 /// ormize errors are database or engine errors: retryable, except a scope
 /// refusal, which is the caller's.
 fn orm(e: OrmError) -> Failure {
@@ -233,7 +274,7 @@ impl Temporalize {
                 ));
             }
         }
-        self.run_unhooked(op, req).await
+        self.run_unhooked(op, req, origin.deadline).await
     }
 
     /// A function call, after the request hooks: hosted on the queue, a
@@ -287,15 +328,10 @@ impl Temporalize {
         let input = req.input.clone().unwrap_or(Value::Null);
         let out = function.handler.call(&cx, input).await;
         drop(cx);
-        if let Some((t, _)) = txn {
-            match &out {
-                Ok(_) => t.commit().await.map_err(orm)?,
-                Err(_) => {
-                    t.rollback().await.ok();
-                }
-            }
+        match txn {
+            Some((t, _)) => finish(t, out, origin.deadline).await,
+            None => out,
         }
-        out
     }
 
     /// A caller's scope for one call (no transaction yet).
@@ -352,7 +388,12 @@ impl Temporalize {
         self.run_from(Origin::default(), op, req.clone()).await
     }
 
-    async fn run_unhooked(&self, op: Op, req: &Request) -> Result<Value, Failure> {
+    async fn run_unhooked(
+        &self,
+        op: Op,
+        req: &Request,
+        deadline: Option<std::time::SystemTime>,
+    ) -> Result<Value, Failure> {
         guards::require_context(&req.context)?;
         let unknown = || {
             Failure::caller(
@@ -392,15 +433,10 @@ impl Temporalize {
         };
         let out = self.dispatch(op, req, &call).await;
         drop(call);
-        if let Some((t, _)) = txn {
-            match &out {
-                Ok(_) => t.commit().await.map_err(orm)?,
-                Err(_) => {
-                    t.rollback().await.ok();
-                }
-            }
+        match txn {
+            Some((t, _)) => finish(t, out, deadline).await,
+            None => out,
         }
-        out
     }
 
     /// Whether calls run under Postgres row-level security: an

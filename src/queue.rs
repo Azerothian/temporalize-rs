@@ -68,6 +68,12 @@ pub struct Origin {
     /// JSON-decoded Temporal activity headers (for example `mw-run-scope`,
     /// `mw-run-principal`, `mw-run-dry` from a workflow engine interceptor).
     pub headers: BTreeMap<String, serde_json::Value>,
+    /// When the activity times out on the server (its start-to-close or
+    /// schedule-to-close, whichever is first): a call that writes rolls
+    /// back instead of committing within [`crate::COMMIT_MARGIN`] of it, so
+    /// a caller told the call timed out never finds it done later. `None`:
+    /// no deadline (an in-process call).
+    pub deadline: Option<std::time::SystemTime>,
 }
 
 /// What a [`ValidateFn`] is handed.

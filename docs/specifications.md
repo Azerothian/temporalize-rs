@@ -519,7 +519,9 @@ transaction, or a plain one on the pool. ormize's writer runs each entry
 in a savepoint inside it, and the first error rolls the whole call back:
 nothing of a failed `mutate`, `csv` or class method stays written, so a
 retried activity starts from a clean slate. Reads without RLS run outside
-any transaction.
+any transaction. A call with a deadline (`Origin::deadline`, set for every
+activity) commits only while `now + COMMIT_MARGIN` is before it; later it
+rolls back and fails with `Unavailable` (§13.7).
 
 ### 8.4 `mutate`
 
@@ -790,6 +792,7 @@ message otherwise. `Failure` implements `std::error::Error`.
 | `Validation` | `TemporalizeValidation` | `context.transaction`, pagination, order direction, unknown input field, non-object input / entries, missing `id` / `method` / `mutation` / `csv`, coded CSV errors |
 | `NotFound` | `TemporalizeNotFound` | §9.2, §9.3 |
 | `UnscopedMutation` | `TemporalizeUnscopedMutation` | §6.4 |
+| `Unavailable` | `TemporalizeUnavailable` | not a refusal: the call ran out of time (§13.7); nothing was written, the caller may try again (`Failure::out_of_time`, message `OUT_OF_TIME`). `Failure::refused` / `ClientError::refused` are true for every other kind |
 
 ### 11.2 ormize errors
 
@@ -812,7 +815,7 @@ activity's retry policy applies. The message is the `Failure` message.
 ```rust
 pub struct ClientError { pub kind: Option<ErrorType>, pub message: String }
 impl ClientError { pub fn from_failure(e: &IncomingError) -> Self; }
-impl ErrorType { pub const ALL: [ErrorType; 7]; pub fn from_name(&str) -> Option<ErrorType>; }
+impl ErrorType { pub const ALL: [ErrorType; 8]; pub fn from_name(&str) -> Option<ErrorType>; }
 ```
 
 `TemporalizeClient::run` maps a workflow failure (`WorkflowGetResultError::
@@ -820,8 +823,12 @@ Failed`) with `from_failure`: it walks the decoded failure chain (workflow
 → activity → application failure) through `IncomingError::cause`; `kind` is
 the innermost `ApplicationFailure` whose **type** is an `ErrorType` wire
 name (`ErrorType::from_name`), and `message` the innermost failure's
-message (the guard's own wording). Nothing is read from error text. Any
-other result error (cancelled, terminated, timed out, …) and every start
+message (the guard's own wording). Nothing is read from error text. A
+chain with a `TimeoutFailure` and no typed application failure (an
+activity no worker picked up, or one that ran past its timeout), and a
+workflow that timed out (`WorkflowGetResultError::TimedOut`, the execution
+timeout of §13.7), are `ClientError::out_of_time()` (`Unavailable`). Any
+other result error (cancelled, terminated, …) and every start
 error is `kind: None` with the error's `Display`. Before starting, a model
 missing from the queue map is `kind: Some(UnknownModel)`, `temporalize: no
 task queue for model '<model>'`, and a request whose `activity_options` do
@@ -1024,6 +1031,7 @@ impl TemporalizeClient {
     pub fn workflow_id_prefix(self, prefix: impl Into<String>) -> Self;  // default "temporalize-"
     pub fn workflow_queue(self, queue: impl Into<String>) -> Self;       // default: the map's
     pub fn workflow_queue_name(&self) -> Option<&str>;
+    pub fn call_timeout(self, timeout: std::time::Duration) -> Self;     // default: none (§13.7)
     pub fn queue_map(&self) -> &QueueMap;
     pub async fn run(&self, op: Op, req: Request, workflow_id: Option<String>)
         -> Result<Value, ClientError>;
@@ -1041,6 +1049,36 @@ the queue looked up; without one on the looked-up queue itself, with
 for its result, and maps errors as §11.4. A stable `workflow_id` lets a
 retried call deduplicate. The request's `activity_options` set the
 workflow's activity timeouts and retries (§13.2).
+
+### 13.7 Bounded calls
+
+A caller waiting on a call (an HTTP request) must not hang when no worker
+polls the queues, and must never be told a call failed that later runs.
+`TemporalizeClient::call_timeout(t)`:
+
+1. starts the workflow with execution timeout `t`: the server closes it
+   (`TimedOut`) at `t` whether or not a worker ever took it, and a closed
+   workflow's tasks are never dispatched afterwards;
+2. the generic workflows bound their activity by what is left of that
+   timeout less `WORKFLOW_MARGIN` (2 s; `time_left`, `bounded`):
+   schedule-to-start, schedule-to-close and start-to-close are each capped
+   by it (with less than `MIN_ACTIVITY_TIME` left the workflow fails with
+   `Unavailable` at once);
+3. every activity hands the engine its deadline (`Origin::deadline`, the
+   SDK's activity deadline); a call that writes commits only while
+   `now + COMMIT_MARGIN` (3 s) is before it, else it rolls back with
+   `Failure::out_of_time` (§8.3). This also holds without a call timeout:
+   a call that runs past its start-to-close never commits afterwards;
+4. a call that times out is `ClientError::out_of_time()`; if the client
+   loses track of the workflow (an RPC error rather than its outcome) it
+   terminates it.
+
+So a caller told `Unavailable` finds nothing written, even when workers
+start later. The margins leave the commit, the after-call hooks and the
+result's way back time before the server's deadline; a hook that runs
+longer than `COMMIT_MARGIN` can still make a committed call look timed
+out, so keep hooks short. Live test: `tests/temporal.rs`
+`a_call_no_worker_takes_in_time_fails_and_never_runs_later`.
 
 ### 13.6 Payloads
 
