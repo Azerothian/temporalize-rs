@@ -743,7 +743,8 @@ impl Options {
 
 ```rust
 pub struct Completion { pub op: Op, pub request: Request, pub origin: Origin,
-                        pub mutating: bool, pub outcome: Result<Value, Failure> }
+                        pub validated: bool, pub mutating: bool,
+                        pub outcome: Result<Value, Failure> }
 pub type AfterFn = Arc<dyn Fn(Arc<Completion>) -> Pin<Box<dyn Future<Output = ()> + Send>>
     + Send + Sync>;
 impl Options { pub fn after<F, Fut>(self, f: F) -> Self; }   // appends
@@ -753,7 +754,9 @@ Each `Options::after` hook runs, in order, once per `run_from` call (so
 per activity and per in-process `run`), after the call's transaction has
 committed or rolled back. `request` is the request as the hooks left it
 (the verified context), or as it came when a request hook refused it;
-`mutating` is the op's (`Op::mutating`), or the function's for
+`validated` says which (`true`: every request hook passed it, so a host
+can trust the context its hook put there; `false`: refused by a request
+hook, the context unverified); `mutating` is the op's (`Op::mutating`), or the function's for
 `Op::Function`; `outcome` is what the call returns. A hook cannot change or
 undo the call and returns nothing: it records (an audit trail, metrics) and
 handles its own failures. Without hooks nothing is cloned. A model

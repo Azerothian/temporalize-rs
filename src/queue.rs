@@ -36,6 +36,10 @@ pub struct Completion {
     pub op: crate::Op,
     pub request: crate::Request,
     pub origin: Origin,
+    /// Whether every request hook passed the call: `request` is then as the
+    /// hooks left it (a host's verified context). `false`: a hook refused
+    /// it, and `request` is as it came (its context unverified).
+    pub validated: bool,
     /// Whether the call writes (a mutating operation or a write function).
     pub mutating: bool,
     pub outcome: Result<serde_json::Value, crate::Failure>,

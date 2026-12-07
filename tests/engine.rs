@@ -1449,11 +1449,15 @@ mod functions {
         // the request as the hooks left it: the verified context
         assert_eq!((seen[0].op, seen[0].mutating), (Op::Create, true));
         assert_eq!(seen[0].request.context, admin());
+        assert!(seen[0].validated);
         assert!(seen[0].outcome.is_ok());
         assert_eq!((seen[1].op, seen[1].mutating), (Op::Function, false));
         assert_eq!(seen[1].request.method.as_deref(), Some("board.count_mine"));
         assert_eq!(seen[1].outcome, Ok(json!(1)));
-        // a refused call is seen too, with what it came with
+        // a refused call is seen too, with what it came with (not
+        // validated: its context is not to be trusted)
+        assert!(seen[1].validated);
+        assert!(!seen[2].validated);
         assert_eq!(seen[2].request.context, json!({"token": "nope"}));
         assert_eq!(
             seen[2].outcome.as_ref().unwrap_err().kind,

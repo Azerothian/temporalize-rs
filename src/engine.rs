@@ -160,10 +160,11 @@ impl Temporalize {
     /// operation, then the after-call hooks. [`Op::Function`] runs the
     /// function named in [`Request::method`].
     pub async fn run_from(&self, origin: Origin, op: Op, req: Request) -> Result<Value, Failure> {
-        let (req, out) = self.run_hooked(&origin, op, req).await;
+        let (req, validated, out) = self.run_hooked(&origin, op, req).await;
         if !self.options.after.is_empty() {
             let completion = Arc::new(Completion {
                 op,
+                validated,
                 mutating: self.call_mutating(op, &req),
                 request: req,
                 origin,
@@ -189,13 +190,13 @@ impl Temporalize {
     }
 
     /// The request hooks, then the call; the request as the hooks left it
-    /// (as it came, if one refused it).
+    /// (as it came, if one refused it) and whether every hook passed it.
     async fn run_hooked(
         &self,
         origin: &Origin,
         op: Op,
         req: Request,
-    ) -> (Request, Result<Value, Failure>) {
+    ) -> (Request, bool, Result<Value, Failure>) {
         let mut req = req;
         for hook in &self.options.validate {
             match hook(Validation {
@@ -206,7 +207,7 @@ impl Temporalize {
             .await
             {
                 Ok(next) => req = next,
-                Err(e) => return (req, Err(e)),
+                Err(e) => return (req, false, Err(e)),
             }
         }
         let out = if op == Op::Function {
@@ -214,7 +215,7 @@ impl Temporalize {
         } else {
             self.run_model(origin, op, &req).await
         };
-        (req, out)
+        (req, true, out)
     }
 
     async fn run_model(&self, origin: &Origin, op: Op, req: &Request) -> Result<Value, Failure> {
