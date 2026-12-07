@@ -1464,6 +1464,67 @@ mod functions {
             Some(ErrorType::Forbidden)
         );
     }
+
+    /// A call with a deadline answers once its hooks have had what is left
+    /// before `deadline - RETURN_MARGIN`; a slower hook goes on in the
+    /// background (and finishes), and the committed call is answered as
+    /// done, never as timed out. Without a deadline the hook is awaited.
+    #[cfg(feature = "temporal")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_hooks_are_bounded_by_the_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant, SystemTime};
+        let done = Arc::new(AtomicUsize::new(0));
+        let d = done.clone();
+        let options = Options::default()
+            .resolve_permission(permission_for)
+            .after(move |c| {
+                let d = d.clone();
+                async move {
+                    if c.op == Op::Function {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        let t = functions(engine(options).await);
+        let add = |n: &str| Request::function("board.add_two", admin()).input(json!({ "tag": n }));
+        // due in 3.5 s: it may commit (3 s margin), its hook may hold the
+        // answer back until 2.5 s
+        let origin = temporalize::Origin {
+            deadline: Some(SystemTime::now() + Duration::from_millis(3500)),
+            ..Default::default()
+        };
+        let budget = temporalize::hook_budget(origin.deadline, SystemTime::now()).unwrap();
+        assert!(
+            budget <= Duration::from_millis(2500) && budget > Duration::from_millis(2300),
+            "{budget:?}"
+        );
+        let t0 = Instant::now();
+        let out = t.run_from(origin, Op::Function, add("bounded")).await;
+        let took = t0.elapsed();
+        assert_eq!(out, Ok(json!("ok")), "committed, and answered as done");
+        assert!(
+            took < Duration::from_millis(3000),
+            "answered before the hook finished: {took:?}"
+        );
+        assert_eq!(done.load(Ordering::SeqCst), 0, "the hook still runs");
+        assert_eq!(count_all(&t).await, json!(2), "the call committed");
+        // ... and finishes in the background
+        let wait = Instant::now();
+        while done.load(Ordering::SeqCst) == 0 {
+            assert!(
+                wait.elapsed() < Duration::from_secs(10),
+                "the hook finished"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // no deadline (an in-process call): the hook is awaited
+        let t0 = Instant::now();
+        t.run(Op::Function, &add("unbounded")).await.unwrap();
+        assert!(t0.elapsed() >= Duration::from_secs(4));
+        assert_eq!(done.load(Ordering::SeqCst), 2);
+    }
 }
 
 async fn count_all(t: &Temporalize) -> Value {

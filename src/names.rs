@@ -160,8 +160,12 @@ pub enum ErrorType {
     #[serde(rename = "TemporalizeUnscopedMutation")]
     UnscopedMutation,
     /// The call ran out of time: no worker took it before its deadline, or
-    /// it would have committed after it (and rolled back instead). Nothing
-    /// was written; the caller may try again. Not a refusal.
+    /// it would have committed after it (and rolled back instead), or its
+    /// commit, started [`crate::COMMIT_MARGIN`] before the deadline, was
+    /// still running when the server gave up on it. Only that last case
+    /// writes anything: a host that must tell them apart fences the commit
+    /// (records it in the call's own transaction, keyed by the workflow,
+    /// and checks the record on a timeout). Not a refusal.
     #[serde(rename = "TemporalizeUnavailable")]
     Unavailable,
 }
@@ -200,7 +204,7 @@ impl ErrorType {
 /// What a caller is told when its call ran out of time
 /// ([`ErrorType::Unavailable`]).
 pub const OUT_OF_TIME: &str =
-    "temporalize: no worker was available to finish the call in time; nothing was written, try again";
+    "temporalize: no worker was available to finish the call in time; try again";
 
 /// Why an operation failed. A caller error (`kind` set) is permanent and
 /// must not be retried; anything else (a database error) may be.
@@ -227,8 +231,7 @@ impl Failure {
         }
     }
 
-    /// The call ran out of time ([`ErrorType::Unavailable`]): nothing was
-    /// written.
+    /// The call ran out of time ([`ErrorType::Unavailable`]).
     pub fn out_of_time() -> Self {
         Failure::caller(ErrorType::Unavailable, OUT_OF_TIME)
     }

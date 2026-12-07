@@ -763,7 +763,10 @@ hook, the context unverified); `mutating` is the op's (`Op::mutating`), or the f
 undo the call and returns nothing: it records (an audit trail, metrics) and
 handles its own failures. Without hooks nothing is cloned. A model
 operation run inside a function (`FunctionCx::run`) is part of the
-function's call and is not reported on its own.
+function's call and is not reported on its own. A call with a deadline
+(an activity) waits for its hooks only until `deadline - RETURN_MARGIN`;
+past that they finish in the background (§13.7), so a hook must not rely
+on the call waiting for it.
 
 ---
 
@@ -792,7 +795,7 @@ message otherwise. `Failure` implements `std::error::Error`.
 | `Validation` | `TemporalizeValidation` | `context.transaction`, pagination, order direction, unknown input field, non-object input / entries, missing `id` / `method` / `mutation` / `csv`, coded CSV errors |
 | `NotFound` | `TemporalizeNotFound` | §9.2, §9.3 |
 | `UnscopedMutation` | `TemporalizeUnscopedMutation` | §6.4 |
-| `Unavailable` | `TemporalizeUnavailable` | not a refusal: the call ran out of time (§13.7); nothing was written, the caller may try again (`Failure::out_of_time`, message `OUT_OF_TIME`). `Failure::refused` / `ClientError::refused` are true for every other kind |
+| `Unavailable` | `TemporalizeUnavailable` | not a refusal: the call ran out of time (§13.7); nothing was written unless its commit was already running at the deadline (§13.7), the caller may try again (`Failure::out_of_time`, message `OUT_OF_TIME`). `Failure::refused` / `ClientError::refused` are true for every other kind |
 
 ### 11.2 ormize errors
 
@@ -1073,12 +1076,24 @@ polls the queues, and must never be told a call failed that later runs.
    loses track of the workflow (an RPC error rather than its outcome) it
    terminates it.
 
+5. the after-call hooks (§10.1) of a call with a deadline hold its answer
+   back at most until `deadline - RETURN_MARGIN` (1 s; `hook_budget`):
+   hooks still running then go on in the background on the worker's
+   runtime, and the activity returns its outcome. A slow hook never makes
+   a committed call look timed out.
+
 So a caller told `Unavailable` finds nothing written, even when workers
-start later. The margins leave the commit, the after-call hooks and the
-result's way back time before the server's deadline; a hook that runs
-longer than `COMMIT_MARGIN` can still make a committed call look timed
-out, so keep hooks short. Live test: `tests/temporal.rs`
-`a_call_no_worker_takes_in_time_fails_and_never_runs_later`.
+start later, with one exception the engine cannot rule out: a commit that
+started `COMMIT_MARGIN` before the deadline and was still running when the
+server gave up (a stalled database). A host that must answer truthfully in
+that case fences the commit: the call records itself in its own
+transaction under a key the client knows (the workflow id), and on
+`Unavailable` the client takes the same key; a commit still in flight makes
+it wait, a committed one is found, and once the client holds the key no
+late commit can succeed. Live tests: `tests/temporal.rs`
+`a_call_no_worker_takes_in_time_fails_and_never_runs_later`,
+`a_slow_after_hook_never_turns_a_committed_call_into_a_timeout`; engine
+test `functions::after_hooks_are_bounded_by_the_deadline`.
 
 ### 13.6 Payloads
 
@@ -1279,6 +1294,7 @@ uploads, mutations, and the `notes` relationship.
 | `functions::a_function_runs_as_the_caller_in_one_transaction` | the caller's scope inside a function; two creates committing together, or neither when the second step fails; a read function's write refused (`Forbidden`) |
 | `functions::unknown_refused_and_read_only_functions` | an unknown function and a refused one failing alike (`UnknownMethod`); `ContextMissing`; `read_only` refusing a write function only; the hosted-function check by queue |
 | `functions::after_hooks_see_every_call_and_its_outcome` | after-call hooks on a create, a function and a refused call: the verified request (or the one refused), `op`, `mutating`, `outcome` |
+| `functions::after_hooks_are_bounded_by_the_deadline` | a call with a deadline answers before `deadline - RETURN_MARGIN` with its outcome while its slow hook goes on and finishes in the background; without a deadline the hook is awaited |
 | `switches_expose_and_regex` | `expose_class_methods` / `expose_instance_methods` off (`UnknownMethod`); `regex_operators` on passes the guard |
 | `generic_workflows_take_activity_options` (feature `temporal`) | the default 60 s start-to-close; `activityOptions` from the wire (text and millisecond durations, retries); a bad duration (`Validation`) |
 

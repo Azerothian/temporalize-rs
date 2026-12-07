@@ -23,6 +23,7 @@ temporal = [
     "dep:futures",
     "dep:uuid",
     "dep:anyhow",
+    "dep:tokio",
 ]
 
 [dependencies]
@@ -41,10 +42,12 @@ temporalio-workflow = { version = "1.3", optional = true }
 futures = { version = "0.3", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 anyhow = { version = "1", optional = true }
+# bounding the after-call hooks of a call with a deadline
+tokio = { version = "1", features = ["time", "rt"], optional = true }
 
 [dev-dependencies]
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "macros", "sqlx-sqlite", "sqlx-postgres", "with-json"] }
-tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["rt", "macros", "rt-multi-thread", "time"] }
 
 [lints.clippy]
 await_holding_lock = "deny"

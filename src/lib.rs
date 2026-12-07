@@ -41,7 +41,7 @@ pub mod queue;
 #[cfg(feature = "temporal")]
 pub mod temporal;
 
-pub use engine::{Temporalize, COMMIT_MARGIN};
+pub use engine::{hook_budget, Temporalize, COMMIT_MARGIN, RETURN_MARGIN};
 pub use function::{handler, Function, FunctionCx, FunctionFuture, FunctionHandler};
 pub use names::{
     model_service_name, ActivityConfig, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request,

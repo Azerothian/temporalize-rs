@@ -991,3 +991,136 @@ async fn a_call_no_worker_takes_in_time_fails_and_never_runs_later() {
             .unwrap();
     }
 }
+
+/// A function whose after-call hook runs far past the call's deadline:
+/// the activity answers before its deadline (`RETURN_MARGIN`), so the
+/// caller is told the call is done (it committed), never that it ran out
+/// of time; the hook finishes in the background.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_after_hook_never_turns_a_committed_call_into_a_timeout() {
+    let Some((address, namespace)) = env() else {
+        return;
+    };
+    let mut opts = ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1).sqlx_logging(false);
+    let db = Database::connect(opts).await.unwrap();
+    db.get_schema_builder()
+        .register(note::Entity)
+        .apply(&db)
+        .await
+        .unwrap();
+    let registry = Arc::new(
+        Models::new()
+            .model(describe::<note::Entity>("Note"))
+            .registry()
+            .unwrap(),
+    );
+    let prefix = format!("tzh-{}", unique());
+    let wf_queue = format!("{prefix}.wf");
+    let hooked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hooked.clone();
+    let engine = Temporalize::new(
+        registry,
+        ormize::adapter::sea_orm::pool(db),
+        Options::default()
+            .queue_prefix(prefix.clone())
+            .workflow_queue(wf_queue.clone())
+            .after(move |_| {
+                let h = h.clone();
+                async move {
+                    // far past the 8 s call timeout
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+    )
+    .function(Function::write(
+        "notes.add",
+        handler(|cx, input| {
+            Box::pin(async move {
+                cx.run(
+                    Op::Create,
+                    Request::new("Note", Value::Null).input(json!({ "text": input["text"] })),
+                )
+                .await
+            })
+        }),
+    ))
+    .unwrap();
+    let engine = Arc::new(engine);
+    let map = engine.queue_map().clone();
+    let fn_queue = map.queue_for_function("notes.add").unwrap().to_string();
+    let ctx = json!({ "user": { "id": 1 } });
+
+    let url = temporalio_client::Url::from_str(&format!("http://{address}")).unwrap();
+    let connection = Connection::connect(ConnectionOptions::new(url).build())
+        .await
+        .unwrap();
+    let client = Client::new(connection, ClientOptions::new(namespace).build()).unwrap();
+    let runtime = Arc::new(Runtime::from_current_tokio(Default::default()).unwrap());
+    let timeout = Duration::from_secs(8);
+    let t = TemporalizeClient::new(client.clone(), map.clone()).call_timeout(timeout);
+    let (stop_wf, wf_task) = spawn_worker(
+        runtime.clone(),
+        client.clone(),
+        wf_queue.clone(),
+        format!("{prefix}-wf-worker"),
+        |o| temporalize::temporal::register_workflows(o).unwrap(),
+    );
+    let e = engine.clone();
+    let q = fn_queue.clone();
+    let (stop_fn, fn_task) = spawn_worker(
+        runtime.clone(),
+        client.clone(),
+        fn_queue.clone(),
+        format!("{prefix}-fn-worker"),
+        move |o| {
+            assert!(temporalize::temporal::register_activities(o, e, &q) > 0);
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        t.run(
+            Op::Function,
+            Request::function("notes.add", ctx.clone()).input(json!({ "text": "slow-hook" })),
+            Some(format!("{prefix}-slow-hook")),
+        ),
+    )
+    .await
+    .expect("the call ended");
+    let took = started.elapsed();
+    assert_eq!(
+        out.expect("done, not timed out")[0]["text"],
+        "slow-hook",
+        "the committed call is answered as done"
+    );
+    assert!(took < timeout, "answered within the call timeout: {took:?}");
+    assert_eq!(hooked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let count = engine
+        .run(
+            Op::Count,
+            &Request::new("Note", ctx.clone()).where_(json!({ "text": { "eq": "slow-hook" } })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, json!(1), "committed");
+    // the hook goes on and finishes
+    let wait = std::time::Instant::now();
+    while hooked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            wait.elapsed() < Duration::from_secs(30),
+            "the hook finished"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    for (stop, task) in [(stop_wf, wf_task), (stop_fn, fn_task)] {
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
+    }
+}

@@ -52,9 +52,31 @@ impl Call<'_> {
 
 /// How close to its [`Origin::deadline`] a call may still commit. Later,
 /// it rolls back with [`Failure::out_of_time`]: the time left is for the
-/// commit, the after-call hooks and the result's way back to the server
-/// before the activity times out there.
+/// commit and the result's way back to the server before the activity
+/// times out there. The after-call hooks never eat into it: they get only
+/// what is left before [`RETURN_MARGIN`] (see [`Temporalize::run_from`]).
 pub const COMMIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What a call with a deadline keeps for its result's way back to the
+/// server: its after-call hooks may run until `deadline - RETURN_MARGIN`;
+/// hooks still running then go on in the background, and the call returns
+/// its outcome (a committed call is never answered as timed out because a
+/// hook was slow).
+pub const RETURN_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the after-call hooks of a call due by `deadline` may hold its
+/// answer back at `now`: what is left before [`RETURN_MARGIN`] (`None`: no
+/// deadline, no bound).
+pub fn hook_budget(
+    deadline: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> Option<std::time::Duration> {
+    deadline.map(|d| {
+        d.duration_since(now)
+            .unwrap_or_default()
+            .saturating_sub(RETURN_MARGIN)
+    })
+}
 
 /// Whether a call due by `deadline` may still commit now.
 pub fn may_commit(deadline: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
@@ -89,6 +111,29 @@ async fn finish(
             Err(e)
         }
     }
+}
+
+/// Run the after-call hooks `run`, holding the call's answer back at most
+/// `budget` (none: until they finish). Past it they go on in the
+/// background (on the Tokio runtime the worker runs on) and the call
+/// answers: a hook is never why a call that committed times out.
+async fn run_hooks(
+    run: impl std::future::Future<Output = ()> + Send + 'static,
+    budget: Option<std::time::Duration>,
+) {
+    #[cfg(feature = "temporal")]
+    if let (Some(budget), Ok(rt)) = (budget, tokio::runtime::Handle::try_current()) {
+        let task = rt.spawn(run);
+        if tokio::time::timeout(budget, task).await.is_err() {
+            tracing::warn!(
+                ?budget,
+                "temporalize: after-call hooks overran the call's deadline; they go on in the background"
+            );
+        }
+        return;
+    }
+    let _ = budget;
+    run.await;
 }
 
 /// ormize errors are database or engine errors: retryable, except a scope
@@ -203,6 +248,7 @@ impl Temporalize {
     pub async fn run_from(&self, origin: Origin, op: Op, req: Request) -> Result<Value, Failure> {
         let (req, validated, out) = self.run_hooked(&origin, op, req).await;
         if !self.options.after.is_empty() {
+            let deadline = origin.deadline;
             let completion = Arc::new(Completion {
                 op,
                 validated,
@@ -211,9 +257,13 @@ impl Temporalize {
                 origin,
                 outcome: out.clone(),
             });
-            for hook in &self.options.after {
-                hook(completion.clone()).await;
-            }
+            let hooks = self.options.after.clone();
+            let run = async move {
+                for hook in &hooks {
+                    hook(completion.clone()).await;
+                }
+            };
+            run_hooks(run, hook_budget(deadline, std::time::SystemTime::now())).await;
         }
         out
     }
