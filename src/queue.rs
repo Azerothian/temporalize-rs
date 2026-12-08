@@ -97,6 +97,32 @@ pub type ValidateFn = Arc<
         > + Send
         + Sync,
 >;
+/// What a commit fence ([`Options::commit_fence`]) is handed: a call that
+/// succeeded and is about to commit, and its open transaction.
+pub struct FenceCall<'a> {
+    pub op: crate::Op,
+    pub request: &'a crate::Request,
+    pub origin: &'a Origin,
+    /// The call's result (what it answers once committed).
+    pub result: &'a serde_json::Value,
+    /// The call's transaction (as the caller, under RLS when it has it).
+    pub connection: &'a dyn ormize::adapter::Connection,
+}
+
+/// A commit fence: runs in a writing call's transaction just before it
+/// commits (after the call succeeded, before the deadline check), so a host
+/// can record the call in its own transaction (keyed by
+/// [`Origin::workflow_id`]) and, on a timeout, take the same key to learn
+/// for certain whether it committed (and keep a late commit from
+/// succeeding). An `Err` rolls the call back and is its answer.
+pub type CommitFenceFn = Arc<
+    dyn for<'a> Fn(
+            FenceCall<'a>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), crate::Failure>> + Send + 'a>,
+        > + Send
+        + Sync,
+>;
 
 /// TS `TemporalizeOptions`.
 #[derive(Clone)]
@@ -148,6 +174,8 @@ pub struct Options {
     /// workflow schedule its activity on the model's or function's queue
     /// ([`crate::Request::activity_queue`]).
     pub workflow_queue: Option<String>,
+    /// The commit fence (see [`CommitFenceFn`]): none by default.
+    pub commit_fence: Option<CommitFenceFn>,
 }
 
 impl Default for Options {
@@ -171,6 +199,7 @@ impl Default for Options {
             function_queue: None,
             authorize_function: None,
             workflow_queue: None,
+            commit_fence: None,
         }
     }
 }
@@ -235,6 +264,21 @@ impl Options {
 
     pub fn function_queue(mut self, queue: impl Into<String>) -> Self {
         self.function_queue = Some(queue.into());
+        self
+    }
+
+    /// Set the commit fence (see [`CommitFenceFn`]).
+    pub fn commit_fence<F>(mut self, f: F) -> Self
+    where
+        F: for<'a> Fn(
+                FenceCall<'a>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), crate::Failure>> + Send + 'a>,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        self.commit_fence = Some(Arc::new(f));
         self
     }
 

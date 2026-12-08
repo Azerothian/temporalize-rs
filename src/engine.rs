@@ -23,7 +23,8 @@ use crate::guards;
 use crate::names::{model_service_name, CsvUpload, ErrorType, Failure, FindAllResult, Op, Request};
 use crate::params::coerce_transform_params;
 use crate::queue::{
-    build_queue_map, list_models, Completion, Options, Origin, QueueMap, Validation,
+    build_queue_map, list_models, CommitFenceFn, Completion, FenceCall, Options, Origin, QueueMap,
+    Validation,
 };
 
 /// gqlize's temporalize over an ormize registry and a connection.
@@ -86,13 +87,27 @@ pub fn may_commit(deadline: Option<std::time::SystemTime>, now: std::time::Syste
     }
 }
 
-/// Commit `t` when the call succeeded and its deadline allows it, else roll
-/// it back (a late call fails with [`Failure::out_of_time`]).
+/// Commit `t` when the call succeeded, its commit fence (if any) passed
+/// and its deadline allows it, else roll it back (a late call fails with
+/// [`Failure::out_of_time`]).
 async fn finish(
     t: Arc<dyn Transaction>,
     out: Result<Value, Failure>,
     deadline: Option<std::time::SystemTime>,
+    fence: Option<(&CommitFenceFn, Op, &Request, &Origin)>,
 ) -> Result<Value, Failure> {
+    let out = match (out, fence) {
+        (Ok(v), Some((f, op, request, origin))) => f(FenceCall {
+            op,
+            request,
+            origin,
+            result: &v,
+            connection: t.connection(),
+        })
+        .await
+        .map(|()| v),
+        (out, _) => out,
+    };
     match out {
         Ok(_) if !may_commit(deadline, std::time::SystemTime::now()) => {
             t.rollback().await.ok();
@@ -324,7 +339,7 @@ impl Temporalize {
                 ));
             }
         }
-        self.run_unhooked(op, req, origin.deadline).await
+        self.run_unhooked(op, req, origin).await
     }
 
     /// A function call, after the request hooks: hosted on the queue, a
@@ -379,9 +394,27 @@ impl Temporalize {
         let out = function.handler.call(&cx, input).await;
         drop(cx);
         match txn {
-            Some((t, _)) => finish(t, out, origin.deadline).await,
+            Some((t, _)) => {
+                let fence = self.fence_for(function.mutating, Op::Function, req, origin);
+                finish(t, out, origin.deadline, fence).await
+            }
             None => out,
         }
+    }
+
+    /// The commit fence for a call that writes, when one is set.
+    fn fence_for<'a>(
+        &'a self,
+        writes: bool,
+        op: Op,
+        req: &'a Request,
+        origin: &'a Origin,
+    ) -> Option<(&'a CommitFenceFn, Op, &'a Request, &'a Origin)> {
+        self.options
+            .commit_fence
+            .as_ref()
+            .filter(|_| writes)
+            .map(|f| (f, op, req, origin))
     }
 
     /// A caller's scope for one call (no transaction yet).
@@ -438,12 +471,7 @@ impl Temporalize {
         self.run_from(Origin::default(), op, req.clone()).await
     }
 
-    async fn run_unhooked(
-        &self,
-        op: Op,
-        req: &Request,
-        deadline: Option<std::time::SystemTime>,
-    ) -> Result<Value, Failure> {
+    async fn run_unhooked(&self, op: Op, req: &Request, origin: &Origin) -> Result<Value, Failure> {
         guards::require_context(&req.context)?;
         let unknown = || {
             Failure::caller(
@@ -466,9 +494,8 @@ impl Temporalize {
             return Err(unknown());
         }
         let mut sc = self.scope_for(permission.clone(), &req.context);
-        let txn = self
-            .begin_txn(op.mutating() || op == Op::InstanceMethod, &req.context)
-            .await?;
+        let writes = op.mutating() || op == Op::InstanceMethod;
+        let txn = self.begin_txn(writes, &req.context).await?;
         if let Some((t, rls)) = &txn {
             sc.txn = Some(t.clone());
             if *rls {
@@ -484,7 +511,10 @@ impl Temporalize {
         let out = self.dispatch(op, req, &call).await;
         drop(call);
         match txn {
-            Some((t, _)) => finish(t, out, deadline).await,
+            Some((t, _)) => {
+                let fence = self.fence_for(writes, op, req, origin);
+                finish(t, out, origin.deadline, fence).await
+            }
             None => out,
         }
     }

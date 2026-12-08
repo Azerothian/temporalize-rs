@@ -1465,6 +1465,78 @@ mod functions {
         );
     }
 
+    /// The commit fence runs in a writing call's own transaction once the
+    /// call succeeded, with its origin and result; its refusal rolls the
+    /// call back and is the answer. Reads and failed calls never reach it.
+    #[tokio::test]
+    async fn the_commit_fence_runs_in_the_call_before_its_commit() {
+        type Seen = (Op, Option<String>, Value, bool);
+        let seen: Arc<Mutex<Vec<Seen>>> = Default::default();
+        let log = seen.clone();
+        let options = Options::default()
+            .resolve_permission(permission_for)
+            .commit_fence(move |c| {
+                let log = log.clone();
+                Box::pin(async move {
+                    log.lock().unwrap().push((
+                        c.op,
+                        c.origin.workflow_id.clone(),
+                        c.result.clone(),
+                        c.connection.in_transaction(),
+                    ));
+                    if c.origin.workflow_id.as_deref() == Some("fenced-off") {
+                        return Err(Failure::out_of_time());
+                    }
+                    Ok(())
+                })
+            });
+        let t = functions(engine(options).await);
+        let from = |id: &str| temporalize::Origin {
+            workflow_id: Some(id.into()),
+            ..Default::default()
+        };
+        let create = |name: &str| {
+            Request::new("Task", admin()).input(json!({ "name": name, "done": false }))
+        };
+        let row = t
+            .run_from(from("w1"), Op::Create, create("kept"))
+            .await
+            .unwrap();
+        let refused = t
+            .run_from(from("fenced-off"), Op::Create, create("dropped"))
+            .await;
+        assert_eq!(kind(refused), Some(ErrorType::Unavailable));
+        assert_eq!(
+            count_all(&t).await,
+            json!(1),
+            "the refused call rolled back"
+        );
+        // a function's transaction too; a failed call never reaches it
+        t.run_from(
+            from("w2"),
+            Op::Function,
+            Request::function("board.add_two", admin()).input(json!({})),
+        )
+        .await
+        .unwrap();
+        let failed = t
+            .run_from(
+                from("w3"),
+                Op::Function,
+                Request::function("board.add_two", admin()).input(json!({ "fail": "first" })),
+            )
+            .await;
+        assert_eq!(kind(failed), Some(ErrorType::Validation));
+        assert_eq!(count_all(&t).await, json!(3));
+        let seen = seen.lock().unwrap();
+        let ids: Vec<_> = seen.iter().map(|s| s.1.as_deref().unwrap_or("")).collect();
+        assert_eq!(ids, ["w1", "fenced-off", "w2"]);
+        assert_eq!(seen[0].0, Op::Create);
+        assert_eq!(seen[0].2, row, "the call's result");
+        assert!(seen.iter().all(|s| s.3), "inside the call's transaction");
+        assert_eq!(seen[2].0, Op::Function);
+    }
+
     /// A call with a deadline answers once its hooks have had what is left
     /// before `deadline - RETURN_MARGIN`; a slower hook goes on in the
     /// background (and finishes), and the committed call is answered as

@@ -48,6 +48,6 @@ pub use names::{
     RetryConfig, SortEntry, WireDuration, OUT_OF_TIME,
 };
 pub use queue::{
-    build_queue_map, list_models, resolve_queue_name, AfterFn, AuthorizeFunction, Completion,
-    Options, Origin, QueueMap, ValidateFn, Validation,
+    build_queue_map, list_models, resolve_queue_name, AfterFn, AuthorizeFunction, CommitFenceFn,
+    Completion, FenceCall, Options, Origin, QueueMap, ValidateFn, Validation,
 };
