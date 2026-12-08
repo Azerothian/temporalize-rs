@@ -1028,8 +1028,8 @@ async fn a_slow_after_hook_never_turns_a_committed_call_into_a_timeout() {
             .after(move |_| {
                 let h = h.clone();
                 async move {
-                    // far past the 8 s call timeout
-                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    // far past the 15 s call timeout
+                    tokio::time::sleep(Duration::from_secs(25)).await;
                     h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }),
@@ -1058,7 +1058,9 @@ async fn a_slow_after_hook_never_turns_a_committed_call_into_a_timeout() {
         .unwrap();
     let client = Client::new(connection, ClientOptions::new(namespace).build()).unwrap();
     let runtime = Arc::new(Runtime::from_current_tokio(Default::default()).unwrap());
-    let timeout = Duration::from_secs(8);
+    // long enough that the workers' start (they have only just been
+    // spawned) never eats the commit's window
+    let timeout = Duration::from_secs(15);
     let t = TemporalizeClient::new(client.clone(), map.clone()).call_timeout(timeout);
     let (stop_wf, wf_task) = spawn_worker(
         runtime.clone(),
@@ -1081,7 +1083,7 @@ async fn a_slow_after_hook_never_turns_a_committed_call_into_a_timeout() {
 
     let started = std::time::Instant::now();
     let out = tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(45),
         t.run(
             Op::Function,
             Request::function("notes.add", ctx.clone()).input(json!({ "text": "slow-hook" })),
