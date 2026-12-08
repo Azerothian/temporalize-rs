@@ -475,6 +475,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lost_workflow_is_told_from_its_outcome() {
+        use temporalio_client::tonic::Status;
+        // the workflow's outcome: not lost
+        let timed_out = get_result_error(WorkflowGetResultError::TimedOut);
+        assert!(!timed_out.lost() && timed_out.kind == Some(ErrorType::Unavailable));
+        assert!(!get_result_error(WorkflowGetResultError::ContinuedAsNew).lost());
+        // lost track of it: a transport or server error while waiting, a
+        // workflow the server no longer finds
+        for e in [
+            WorkflowGetResultError::Rpc(Status::unavailable("transport error")),
+            WorkflowGetResultError::NotFound(Status::not_found("gone")),
+        ] {
+            let e = get_result_error(e);
+            assert!(e.lost() && e.kind.is_none() && !e.refused(), "{e:?}");
+        }
+        // a start error: whether it started is not known
+        let start = start_error(std::io::Error::other("connection reset"));
+        assert!(start.lost() && start.kind.is_none(), "{start:?}");
+        assert_eq!(start.message, "connection reset");
+        // built by hand: never lost
+        assert!(!ClientError::new(None, "x").lost());
+        assert!(!ClientError::out_of_time().lost());
+        assert!(ClientError::lost_track("x").lost());
+    }
+
+    #[test]
     fn a_bounded_workflow_bounds_its_activity_by_the_time_left() {
         use std::time::UNIX_EPOCH;
         let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
@@ -780,11 +806,15 @@ pub struct TemporalizeClient {
 
 /// A failed client call. `kind` is set when the activity (or a request
 /// hook, or the generic workflow) failed with a caller error: read from the
-/// `ApplicationFailure`'s type, never from its text.
+/// `ApplicationFailure`'s type, never from its text. [`ClientError::lost`]
+/// tells a call whose workflow the client lost track of (its outcome is
+/// not known) from one that failed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientError {
     pub kind: Option<ErrorType>,
     pub message: String,
+    /// See [`ClientError::lost`].
+    lost: bool,
 }
 
 impl std::fmt::Display for ClientError {
@@ -823,22 +853,55 @@ impl ClientError {
             // ran past its timeout: its commit was refused at the deadline
             return ClientError::out_of_time();
         }
-        ClientError { kind, message }
+        ClientError::new(kind, message)
+    }
+
+    /// An error of `kind` with `message`: the workflow's (or the client's)
+    /// answer, not a lost workflow ([`ClientError::lost`] is false).
+    pub fn new(kind: Option<ErrorType>, message: impl Into<String>) -> Self {
+        ClientError {
+            kind,
+            message: message.into(),
+            lost: false,
+        }
+    }
+
+    /// An error for a workflow the client lost track of ([`ClientError::lost`]),
+    /// with `message` (the transport's or the server's error).
+    pub fn lost_track(message: impl Into<String>) -> Self {
+        ClientError {
+            kind: None,
+            message: message.into(),
+            lost: true,
+        }
     }
 
     /// The call ran out of time ([`ErrorType::Unavailable`],
     /// [`crate::OUT_OF_TIME`]).
     pub fn out_of_time() -> Self {
-        ClientError {
-            kind: Some(ErrorType::Unavailable),
-            message: crate::OUT_OF_TIME.to_string(),
-        }
+        ClientError::new(Some(ErrorType::Unavailable), crate::OUT_OF_TIME)
     }
 
     /// Whether the caller was refused (not trusted, not permitted, unknown,
     /// invalid), as opposed to the call failing or running out of time.
     pub fn refused(&self) -> bool {
         matches!(self.kind, Some(k) if k != ErrorType::Unavailable)
+    }
+
+    /// Whether the client lost track of the workflow rather than hearing
+    /// its outcome: starting it failed (the server may still have started
+    /// it: a reply lost on the way is a start error too), or waiting for
+    /// its result failed with something that is not the workflow's own
+    /// outcome (a transport or server error, `NotFound`, a result that
+    /// could not be decoded). `kind` is then `None`, and the workflow may
+    /// have run, may still run until its execution timeout, or never ran:
+    /// the error says nothing about what it did. A host that must answer
+    /// truthfully asks its own record (a commit fence, see
+    /// [`crate::queue::FenceCall`]). False for a workflow's failure, its
+    /// timeout ([`ClientError::out_of_time`]), its cancellation or
+    /// termination, and for errors raised before contacting the server.
+    pub fn lost(&self) -> bool {
+        self.lost
     }
 }
 
@@ -848,18 +911,18 @@ fn get_result_error(e: WorkflowGetResultError) -> ClientError {
         // the execution timeout: no worker ran it in time; the server has
         // closed it, so it never runs later
         WorkflowGetResultError::TimedOut => ClientError::out_of_time(),
-        _ => ClientError {
-            kind: None,
-            message: e.to_string(),
-        },
+        // the workflow's own end (cancelled, terminated, continued as new)
+        _ if e.is_workflow_outcome() => ClientError::new(None, e.to_string()),
+        // not its outcome: the client lost track of it
+        _ => ClientError::lost_track(e.to_string()),
     }
 }
 
+/// Starting a workflow failed: whether the server started it is not known
+/// (its reply may be what was lost), so the workflow is lost
+/// ([`ClientError::lost`]), never reported as anything else.
 fn start_error(e: impl std::error::Error) -> ClientError {
-    ClientError {
-        kind: None,
-        message: e.to_string(),
-    }
+    ClientError::lost_track(e.to_string())
 }
 
 impl TemporalizeClient {
@@ -923,26 +986,23 @@ impl TemporalizeClient {
     ) -> Result<Value, ClientError> {
         let queue = if op == Op::Function {
             let name = req.method.as_deref().unwrap_or_default();
-            self.queue_map
-                .queue_for_function(name)
-                .ok_or_else(|| ClientError {
-                    kind: Some(ErrorType::UnknownMethod),
-                    message: format!("temporalize: no task queue for function '{name}'"),
-                })?
+            self.queue_map.queue_for_function(name).ok_or_else(|| {
+                ClientError::new(
+                    Some(ErrorType::UnknownMethod),
+                    format!("temporalize: no task queue for function '{name}'"),
+                )
+            })?
         } else {
-            self.queue_map
-                .queue_for(&req.model)
-                .ok_or_else(|| ClientError {
-                    kind: Some(ErrorType::UnknownModel),
-                    message: format!("temporalize: no task queue for model '{}'", req.model),
-                })?
+            self.queue_map.queue_for(&req.model).ok_or_else(|| {
+                ClientError::new(
+                    Some(ErrorType::UnknownModel),
+                    format!("temporalize: no task queue for model '{}'", req.model),
+                )
+            })?
         }
         .to_string();
         if let Some(o) = &req.activity_options {
-            o.check().map_err(|f| ClientError {
-                kind: f.kind,
-                message: f.message,
-            })?;
+            o.check().map_err(|f| ClientError::new(f.kind, f.message))?;
         }
         let queue = match &self.workflow_queue {
             Some(wf) => {

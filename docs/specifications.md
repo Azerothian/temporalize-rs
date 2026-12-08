@@ -816,8 +816,15 @@ activity's retry policy applies. The message is the `Failure` message.
 ### 11.4 `ClientError`
 
 ```rust
-pub struct ClientError { pub kind: Option<ErrorType>, pub message: String }
-impl ClientError { pub fn from_failure(e: &IncomingError) -> Self; }
+pub struct ClientError { pub kind: Option<ErrorType>, pub message: String, /* lost */ }
+impl ClientError {
+    pub fn from_failure(e: &IncomingError) -> Self;
+    pub fn new(kind: Option<ErrorType>, message: impl Into<String>) -> Self; // not lost
+    pub fn lost_track(message: impl Into<String>) -> Self;                     // lost
+    pub fn out_of_time() -> Self;
+    pub fn refused(&self) -> bool;
+    pub fn lost(&self) -> bool;
+}
 impl ErrorType { pub const ALL: [ErrorType; 8]; pub fn from_name(&str) -> Option<ErrorType>; }
 ```
 
@@ -832,7 +839,21 @@ activity no worker picked up, or one that ran past its timeout), and a
 workflow that timed out (`WorkflowGetResultError::TimedOut`, the execution
 timeout of §13.7), are `ClientError::out_of_time()` (`Unavailable`). Any
 other result error (cancelled, terminated, …) and every start
-error is `kind: None` with the error's `Display`. Before starting, a model
+error is `kind: None` with the error's `Display`.
+
+`ClientError::lost()` tells a workflow the client lost track of from the
+workflow's own outcome. It is true for every start error (the server may
+have started the workflow and the reply was lost: a start error is never
+reported as a refusal or as the workflow's failure) and for a result error
+that is not the workflow's outcome (`!WorkflowGetResultError::
+is_workflow_outcome()`: a transport or server error while waiting,
+`NotFound`, a result that could not be decoded); `kind` is then `None`.
+Such a workflow may have run, may still run until its execution timeout
+(§13.7: a bounded call terminates it when it loses track of it while
+waiting, best effort), or never ran: a host that must answer truthfully
+asks its commit fence (§13.7). It is false for a failure, the timeout,
+cancellation, termination, continue-as-new, and the errors raised before
+contacting the server. Before starting, a model
 missing from the queue map is `kind: Some(UnknownModel)`, `temporalize: no
 task queue for model '<model>'`, and a request whose `activity_options` do
 not parse is `kind: Some(Validation)`; neither contacts the server.
@@ -1074,7 +1095,8 @@ polls the queues, and must never be told a call failed that later runs.
    a call that runs past its start-to-close never commits afterwards;
 4. a call that times out is `ClientError::out_of_time()`; if the client
    loses track of the workflow (an RPC error rather than its outcome) it
-   terminates it.
+   terminates it, and the error is `lost()` (§11.4), as is every start
+   error.
 
 5. the after-call hooks (§10.1) of a call with a deadline hold its answer
    back at most until `deadline - RETURN_MARGIN` (1 s; `hook_budget`):
@@ -1088,12 +1110,14 @@ started `COMMIT_MARGIN` before the deadline and was still running when the
 server gave up (a stalled database). A host that must answer truthfully in
 that case fences the commit: the call records itself in its own
 transaction under a key the client knows (the workflow id), and on
-`Unavailable` the client takes the same key; a commit still in flight makes
+`Unavailable`, and on any error that is `lost()` (§11.4) or that is not a
+refusal, the client takes the same key; a commit still in flight makes
 it wait, a committed one is found, and once the client holds the key no
 late commit can succeed. Live tests: `tests/temporal.rs`
 `a_call_no_worker_takes_in_time_fails_and_never_runs_later`,
 `a_slow_after_hook_never_turns_a_committed_call_into_a_timeout`; engine
-test `functions::after_hooks_are_bounded_by_the_deadline`.
+test `functions::after_hooks_are_bounded_by_the_deadline`; unit test
+`temporal::tests::a_lost_workflow_is_told_from_its_outcome`.
 
 ### 13.6 Payloads
 
