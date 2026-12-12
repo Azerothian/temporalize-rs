@@ -27,7 +27,7 @@ temporal = [
 ]
 
 [dependencies]
-ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "760ad2c62ab2cfd099a3c0838e72d40de9a9db7e" }
+ormize = { git = "https://github.com/Azerothian/ormize-rs", rev = "67b07553f46fa4c29b9819c8cc19526d65782132" }
 # only for the `Connection` signature (ormize's own sea-query)
 sea-query = { version = "~1.0.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

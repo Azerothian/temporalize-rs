@@ -141,19 +141,28 @@ async fn the_database_enforces_the_callers_rows() {
         .unwrap();
 
         let member = role.clone();
+        let rls = RlsConfig {
+            role: Arc::new(move |ctx| ctx["user"].is_object().then(|| member.clone())),
+            settings: Arc::new(|ctx| match ctx["user"]["id"].as_i64() {
+                Some(id) => vec![("app.user_id".to_string(), SettingValue::from(id))],
+                None => vec![],
+            }),
+            soft_delete_flag: None,
+        };
+        // behind a transaction-mode pooler (ormize's wrapper): the role and
+        // settings are per transaction, so the same pool serves every caller
+        let pooled = Temporalize::new(
+            registry.clone(),
+            ormize::adapter::transaction_pooling(ormize::adapter::sea_orm::pool(conn.clone())),
+            Options::default().rls(rls.clone()),
+        );
         let t = Temporalize::new(
             registry,
             ormize::adapter::sea_orm::pool(conn.clone()),
-            Options::default().rls(RlsConfig {
-                role: Arc::new(move |ctx| ctx["user"].is_object().then(|| member.clone())),
-                settings: Arc::new(|ctx| match ctx["user"]["id"].as_i64() {
-                    Some(id) => vec![("app.user_id".to_string(), SettingValue::from(id))],
-                    None => vec![],
-                }),
-                soft_delete_flag: None,
-            }),
+            Options::default().rls(rls),
         );
         assert!(t.rls_active());
+        assert!(pooled.rls_active());
 
         let t = &t;
         let all = |id| async move {
@@ -215,6 +224,34 @@ async fn the_database_enforces_the_callers_rows() {
             .await
             .unwrap();
         assert_eq!(others, json!(3));
+
+        // the same through the pooling wrapper, callers interleaved
+        for (id, total) in [(1, 3), (2, 1), (1, 3)] {
+            let rows = pooled
+                .run(Op::FindAll, &Request::new("Note", user(id)))
+                .await
+                .unwrap();
+            assert_eq!(rows["total"], json!(total), "user {id}");
+        }
+        let theirs = pooled
+            .run(
+                Op::Update,
+                &Request::new("Note", user(2))
+                    .where_(json!({"body": {"eq": "new"}}))
+                    .input(json!({"body": "taken"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(theirs, json!([]));
+        let created = pooled
+            .run(
+                Op::Create,
+                &Request::new("Note", user(2)).input(json!({"body": "pooled", "ownerId": 2})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created[0]["ownerId"], json!(2));
+        assert_eq!(all(2).await.unwrap()["total"], json!(2));
     })
     .await;
 

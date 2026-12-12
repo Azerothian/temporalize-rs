@@ -474,6 +474,12 @@ refuses without an error (0 rows changed, e.g. an RLS `USING` clause) is
 left out of the writer's result, as a row outside the scope is; a create a
 `WITH CHECK` clause refuses is a database error (retryable).
 
+Nothing here is session state: the role and settings are per transaction,
+and statements outside a call's transaction carry none, so a pool behind a
+transaction-mode pooler (ormize's `adapter::transaction_pooling` wrapper,
+which runs each such statement in a transaction of its own) behaves the
+same. The commit fence runs on the call's transaction either way.
+
 ---
 
 ## 8. Writes
