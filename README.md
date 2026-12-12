@@ -160,6 +160,16 @@ activity workers in each process. See
   `csvWorkflow`). A CSV upload travels as `{ "op": "update", "rows": [{
   "row": 1, "input": {...}, "where": {...} }], "apply": {...} }`.
 
+## Behind a Postgres pooler
+
+temporalize keeps no session state: under RLS each call is one transaction
+with `set_config(..., true)` and `SET LOCAL ROLE` (ormize's `RlsConfig`), and
+the commit fence runs in that same transaction. Behind PgBouncer or Supavisor
+in transaction mode, hand it a pool as ormize's
+[Postgres poolers](https://github.com/Azerothian/ormize-rs#postgres-poolers-pgbouncer-supavisor)
+section describes (for example `ormize::adapter::sea_orm::connect_for_transaction_pooling`,
+or any pool wrapped in `ormize::adapter::transaction_pooling`).
+
 ## Caveats (as TS)
 
 - Activities are at-least-once: a create that times out after writing is

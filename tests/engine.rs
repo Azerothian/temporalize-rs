@@ -991,6 +991,90 @@ async fn methods_run_in_the_calls_transaction() {
     assert_eq!(count, json!(0), "the method's write was rolled back");
 }
 
+/// Behind a pooler in transaction mode (ormize's `transaction_pooling`
+/// wrapper): reads and writes run, a write and its commit fence share the
+/// call's one transaction (a fence's own write commits or rolls back with
+/// the call), and a failed method or mutation still leaves nothing behind.
+#[tokio::test]
+async fn calls_run_through_a_transaction_pooling_pool() {
+    let options = Options::default()
+        .resolve_permission(permission_for)
+        .commit_fence(|c| {
+            Box::pin(async move {
+                assert!(c.connection.in_transaction(), "the call's transaction");
+                // the host's record of the call, in the call's transaction
+                c.connection
+                    .execute(Stmt::new(
+                        "INSERT INTO notes (text) VALUES ('fence')",
+                        vec![],
+                    ))
+                    .await
+                    .map_err(|e| {
+                        temporalize::Failure::caller(ErrorType::Validation, e.to_string())
+                    })?;
+                if c.request.input.as_ref().map(|i| &i["name"]) == Some(&json!("refused")) {
+                    return Err(temporalize::Failure::out_of_time());
+                }
+                Ok(())
+            })
+        });
+    let registry = Arc::new(models().registry().unwrap());
+    let pool = ormize::adapter::transaction_pooling(ormize::adapter::sea_orm::pool(db().await));
+    assert!(!pool.in_transaction());
+    let t = Temporalize::new(registry, pool, options.queue_prefix("app"));
+    seed(&t).await;
+    assert_eq!(count_all(&t).await, json!(3));
+    let refused = t
+        .run(
+            Op::Create,
+            &Request::new("Task", admin()).input(json!({"name": "refused", "done": false})),
+        )
+        .await;
+    assert_eq!(kind(refused), Some(ErrorType::Unavailable));
+    assert_eq!(
+        count_all(&t).await,
+        json!(3),
+        "the refused call rolled back"
+    );
+    let notes = t
+        .run(Op::Count, &Request::new("Note", admin()))
+        .await
+        .unwrap();
+    assert_eq!(
+        notes,
+        json!(3),
+        "the fence wrote with each committed call, and not with the refused one"
+    );
+    let ghost = Request::new("Task", admin()).method("ghost", None);
+    assert_eq!(
+        t.run(Op::ClassMethod, &ghost).await.unwrap_err().message,
+        "boom"
+    );
+    let m = json!({
+        "create": [{"name": "kept?", "done": false}],
+        "update": [{"where": {"name": {"eq": "a"}}, "input": {"notes": {"create": {"text": null}}}}]
+    });
+    assert!(t.run(Op::Mutate, &mutate(admin(), m)).await.is_err());
+    assert_eq!(
+        count_all(&t).await,
+        json!(3),
+        "the failed calls left nothing"
+    );
+    let rows = t
+        .run(
+            Op::FindAll,
+            &Request::new("Task", member(7))
+                .order_by(vec![SortEntry::Directed("name".into(), "ASC".into())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows["total"], json!(2), "the caller's scope applies");
+    assert!(
+        rows["rows"][0].get("secret").is_none(),
+        "and its projection"
+    );
+}
+
 #[tokio::test]
 async fn csv_uploads_check_their_gate_keys_and_transforms() {
     use ormize::csv::{CsvOperation, RowArgs};
